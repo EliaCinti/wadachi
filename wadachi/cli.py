@@ -4,6 +4,8 @@ wadachi CLI.
     wadachi                # avvia il server MCP (stdio) — comportamento storico,
                            # le config MCP esistenti continuano a funzionare
     wadachi init           # setup guidato: brain dir, DB migrato, config MCP
+    wadachi serve-http     # server MCP su HTTP (streamable-http), per client
+                           # che non possono spawnare un processo stdio locale
     wadachi --version
 
 `init` è idempotente: rieseguirlo non danneggia nulla (le migrazioni fanno
@@ -250,6 +252,14 @@ def main() -> int:
     p_res.add_argument("--force", action="store_true",
                        help="con --to: sovrascrivi una destinazione non vuota")
 
+    p_http = sub.add_parser("serve-http", help="avvia il server MCP su HTTP (streamable-http) "
+                                                "invece di stdio — per client che non possono "
+                                                "spawnare un processo locale (es. container)")
+    p_http.add_argument("--host", help="default: $WADACHI_HTTP_HOST o 127.0.0.1")
+    p_http.add_argument("--port", type=int, help="default: $WADACHI_HTTP_PORT o 8765")
+    p_http.add_argument("--token", help="bearer token richiesto ai client "
+                                        "(default: $WADACHI_HTTP_TOKEN, nessuno = senza auth)")
+
     args = parser.parse_args()
 
     if args.command == "init":
@@ -312,6 +322,15 @@ def main() -> int:
         if not args.dry_run and st["updated"]:
             print(f"\nApri {brain} come vault in Obsidian: il grafo ora ha i collegamenti. 轍")
         return 0
+    if args.command == "serve-http":
+        if args.host:
+            os.environ["WADACHI_HTTP_HOST"] = args.host
+        if args.port:
+            os.environ["WADACHI_HTTP_PORT"] = str(args.port)
+        if args.token:
+            os.environ["WADACHI_HTTP_TOKEN"] = args.token
+        from wadachi.server_http import main as http_main
+        return http_main()
 
     # nessun sottocomando → server MCP (import lazy: init non deve toccare
     # il BRAIN_DIR di default solo per colpa dell'import del server)

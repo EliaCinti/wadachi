@@ -27,10 +27,10 @@ operation in the whole product is an explicit `delete_memory`.
 wadachi export                    # → wadachi-export-<timestamp>.tar.gz
 ```
 
-The entire brain (markdown + db + schema/index/log) with a `MANIFEST.json`
-(version, counts, schema). **Strictly read-only**: no migrations run, the brain is
-byte-identical after — verified by test. This is what makes the cautious upgrade
-path possible:
+The brain (markdown memories, `brain.db`, `SCHEMA.md`, `index.md`, `log.md`, plus
+`desks/` as of the upcoming portability update) with a `MANIFEST.json` (version,
+counts, schema). **Strictly read-only**: no migrations run, the brain is byte-identical
+after — verified by test. This is what makes the cautious upgrade path possible:
 
 > **Coming from Engram?** Install wadachi → `wadachi export` immediately (nothing
 > has migrated yet) → archive somewhere safe → then let init/doctor migrate with
@@ -49,8 +49,10 @@ reversible: restore the safety export to return to the present.
 
 ## 6 · Session backups (optional)
 
-A Stop-hook (or any scheduler) can run a bundled script that tars the brain at every
-session end with rotation. Cheap insurance on top of everything above.
+A bundled script (`scripts/backup-brain.sh`) tars the brain with rotation (last 10).
+Note: when wired to Claude Code's `Stop` hook, it fires after every assistant reply
+(not only on session exit); for multi-day retention, pair it with periodic
+`wadachi export` snapshots or a cron job. Cheap insurance on top of everything above.
 
 ## The philosophy, stated once
 

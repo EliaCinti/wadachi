@@ -17,11 +17,13 @@ Antigravity registration. Idempotent. Flags: `--brain-dir`, `--no-claude`,
 ## wadachi doctor
 
 Read-only diagnosis: dir & permissions, DB integrity, schema version vs available
-migrations, missing/orphan/malformed files, wiki files, search mode, MCP
+migrations, missing/orphan/malformed files, legacy Windows backslash paths in the DB,
+wiki files, search mode (including Python 3.15 keyword-fallback notice), MCP
 registration. Exit code 0/1.
 
 `--fix` repairs **only what's safe**: missing directories, non-canonical frontmatter
-(regenerated from the DB, prose untouched), regenerated index, missing SCHEMA.md.
+(regenerated from the DB, prose untouched), legacy Windows `\` paths normalized to
+POSIX `/` in the DB, regenerated index, missing SCHEMA.md.
 `--no-mcp` skips the client check. See [[troubleshooting]].
 
 ## wadachi sleep
@@ -51,4 +53,6 @@ current state first. See [[safety]].
 | var | effect |
 |---|---|
 | BRAIN_DIR | where the brain lives |
+| WADACHI_TOOLSETS | comma-separated MCP toolsets to expose (default `work`; set `work,maintenance` to expose all 37 tools) |
 | WADACHI_LOG | log level for `logs/wadachi.log` (default INFO; DEBUG adds per-tool timings) |
+| GRAPHIFY_BIN | optional path to the `graphify` CLI for entity graph builds |

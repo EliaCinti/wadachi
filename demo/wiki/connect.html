@@ -145,6 +145,9 @@ brain. Any MCP-compatible client works.</p>
 <p><code>.cursor/mcp_servers.json</code> — same JSON shape as Claude Desktop.</p>
 <h2>Antigravity</h2>
 <p><code>~/.gemini/antigravity-ide/mcp_config.json</code> — written by <code>wadachi init</code>; same shape.</p>
+<h2>Codex</h2>
+<p>Add <code>wadachi</code> as a standard stdio MCP server in <code>~/.codex/config.toml</code> with <code>BRAIN_DIR</code>
+set in its environment (<code>wadachi init</code> does not auto-register Codex yet).</p>
 <h2>Any other MCP client</h2>
 <p>Point it at the <code>wadachi</code> executable with <code>BRAIN_DIR</code> in the environment. If your
 client can't set env vars, wadachi falls back to <code>~/.wadachi</code> (or a legacy

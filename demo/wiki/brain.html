@@ -131,8 +131,10 @@ cloud copy. This page is the map.</p>
 ├── backups/       # automatic backups (migrations, sessions, pre-restore)
 ├── logs/          # server log — attach to bug reports
 ├── global/        # cross-project memories (.md)
-└── projects/
-    └── &lt;name&gt;/    # per-project memories (.md)
+├── projects/
+│   └── &lt;name&gt;/    # per-project memories (.md)
+└── desks/
+    └── &lt;name&gt;/    # per-project active desks (.md) + archived/
 </code></pre>
 <h2>Files are the source of truth</h2>
 <p>Each memory is a <strong>plain markdown file</strong> with YAML frontmatter. The content of the
@@ -167,10 +169,12 @@ the database <strong>without touching your prose</strong>.</p>
   delete, merge, obsidian-links run. Grep it to answer "what happened last Tuesday?".</li>
 </ul>
 <h2>brain.db, briefly</h2>
-<p>SQLite, one file, versioned schema. Tables: <code>memories</code>, <code>decisions</code>, <code>projects</code>,
+<p>SQLite, one file, versioned schema (v3). Tables: <code>memories</code>, <code>decisions</code>, <code>projects</code>,
 <code>memory_versions</code> (every prior version of every edited memory), <code>beliefs</code> (the
-epistemic envelope, <a class="wl" href="beliefs.html">Beliefs, staleness &amp; decay</a>), <code>insights</code>, <code>schema_version</code> (migrations,
-<a class="wl" href="safety.html">Safety — the whole chain</a>). Embeddings are cached here as blobs so semantic search is instant.</p>
+epistemic envelope, <a class="wl" href="beliefs.html">Beliefs, staleness &amp; decay</a>), <code>insights</code>, <code>desks</code> (index of active/archived desks;
+the full plan and log live in <code>desks/&lt;project&gt;/&lt;slug&gt;.md</code>), and <code>schema_version</code>
+(migrations, <a class="wl" href="safety.html">Safety — the whole chain</a>). Embeddings are cached here as blobs so semantic search is
+instant.</p>
 <div class="wk-foot"><a href="hooks.html">← Claude Code hooks</a><a href="memories.html">Memories →</a></div>
 </main>
 </div>

@@ -6,6 +6,11 @@ pointer-based format** designed to cost ~400–600 tokens instead of thousands.
 ## What it returns
 
 ```
+## 🖿 scrivania aperta — `crdt-merge`
+**CRDT merge strategy**
+Prossimo passo: **verify conflict test**
+→ desk_read() per il resto
+
 # wadachi · project: myapp · search: semantic
 ## memorie (rilevanza ↓)
 #12 architecture ·0.81· CRDT merge strategy

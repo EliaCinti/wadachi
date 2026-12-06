@@ -12,8 +12,10 @@ cloud copy. This page is the map.
 ├── backups/       # automatic backups (migrations, sessions, pre-restore)
 ├── logs/          # server log — attach to bug reports
 ├── global/        # cross-project memories (.md)
-└── projects/
-    └── <name>/    # per-project memories (.md)
+├── projects/
+│   └── <name>/    # per-project memories (.md)
+└── desks/
+    └── <name>/    # per-project active desks (.md) + archived/
 ```
 
 ## Files are the source of truth
@@ -58,7 +60,9 @@ Following the LLM Wiki pattern ([[obsidian-okf]]):
 
 ## brain.db, briefly
 
-SQLite, one file, versioned schema. Tables: `memories`, `decisions`, `projects`,
+SQLite, one file, versioned schema (v3). Tables: `memories`, `decisions`, `projects`,
 `memory_versions` (every prior version of every edited memory), `beliefs` (the
-epistemic envelope, [[beliefs]]), `insights`, `schema_version` (migrations,
-[[safety]]). Embeddings are cached here as blobs so semantic search is instant.
+epistemic envelope, [[beliefs]]), `insights`, `desks` (index of active/archived desks;
+the full plan and log live in `desks/<project>/<slug>.md`), and `schema_version`
+(migrations, [[safety]]). Embeddings are cached here as blobs so semantic search is
+instant.

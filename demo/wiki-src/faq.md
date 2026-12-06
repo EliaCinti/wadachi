@@ -4,8 +4,10 @@
 
 **Does wadachi send my data anywhere?**
 No. No telemetry, no analytics, no cloud calls, no "anonymous usage statistics".
-Embeddings are computed locally. The only network access in the product's life is
-pip downloading the package. This is design rule #1, not a toggle.
+Embeddings are computed locally. The only network accesses are installing the package
+and, if you enable `[semantic]`, the one-time download of the local embedding model
+(`~200 MB`) on first use. After that, no network is ever touched. This is design rule
+#1, not a toggle.
 
 **How do you improve it without telemetry, then?**
 People tell us. There's a "Share your setup" issue template — voluntary feedback is
@@ -45,8 +47,9 @@ first with `wadachi export`. Full chain in [[safety]].
 handles Italian and other European languages reasonably. Keyword mode is
 language-neutral. A multilingual model option is on the roadmap.
 
-**Can several agents share one brain?** Several *clients* on one machine, yes —
-they're all the same server. Several machines: one writer at a time ([[connect]]).
+**Can several agents share one brain?** Several *clients* on one machine, yes — each
+MCP stdio client spawns its own process and SQLite WAL + `BEGIN IMMEDIATE` serializes
+concurrent local writes. Several machines: one writer at a time ([[connect]]).
 
 ## Comparisons
 
@@ -71,8 +74,9 @@ second reaches the model without drowning it.
 whole history is in the repo's CHANGELOG — including the day it was renamed from
 Engram after discovering four name collisions ([[faq|ask why() about it]] 😉).
 
-**When is v1.0?** When the tool API and schema have been stable for a month.
-The clock is running.
+**When is v1.0?** After the pre-1.0 milestone roadmap in the repository README
+(reliability & brain hygiene, improved non-English recall, and multi-brain/runtime
+stabilization) lands cleanly with frozen MCP/CLI/vault contracts.
 
 **How do I contribute?** PRs welcome (CONTRIBUTING.md has the four rules and the
 dev setup). Not a coder? Feedback is the most valuable contribution there is.

@@ -157,7 +157,7 @@ command; without it, every script stays silent rather than guessing a brain.</p>
 <tr>
 <td><code>scripts/backup-brain.sh</code></td>
 <td><code>Stop</code> (<code>async</code>)</td>
-<td>Creates a compressed snapshot of the brain directory, keeping the last 10 archives.</td>
+<td>Creates a compressed snapshot of the brain directory, keeping the last 10 archives. Note: Claude Code's <code>Stop</code> hook fires after each reply (not only on session exit), so pair with periodic <code>wadachi export</code> for multi-day retention.</td>
 </tr>
 </tbody>
 </table></div>

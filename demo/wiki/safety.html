@@ -138,10 +138,10 @@ operation in the whole product is an explicit <code>delete_memory</code>.</p>
 <h2>4 · export — the portable snapshot</h2>
 <pre><code class="language-bash">wadachi export                    # → wadachi-export-&lt;timestamp&gt;.tar.gz
 </code></pre>
-<p>The entire brain (markdown + db + schema/index/log) with a <code>MANIFEST.json</code>
-(version, counts, schema). <strong>Strictly read-only</strong>: no migrations run, the brain is
-byte-identical after — verified by test. This is what makes the cautious upgrade
-path possible:</p>
+<p>The brain (markdown memories, <code>brain.db</code>, <code>SCHEMA.md</code>, <code>index.md</code>, <code>log.md</code>, plus
+<code>desks/</code> as of the upcoming portability update) with a <code>MANIFEST.json</code> (version,
+counts, schema). <strong>Strictly read-only</strong>: no migrations run, the brain is byte-identical
+after — verified by test. This is what makes the cautious upgrade path possible:</p>
 <blockquote>
 <p><strong>Coming from Engram?</strong> Install wadachi → <code>wadachi export</code> immediately (nothing
 has migrated yet) → archive somewhere safe → then let init/doctor migrate with
@@ -155,8 +155,10 @@ wadachi restore &lt;archive&gt; --replace          # &quot;restart from here&quo
 the current state</strong> to <code>backups/pre-restore-&lt;ts&gt;.tar.gz</code>. Even going back in time is
 reversible: restore the safety export to return to the present.</p>
 <h2>6 · Session backups (optional)</h2>
-<p>A Stop-hook (or any scheduler) can run a bundled script that tars the brain at every
-session end with rotation. Cheap insurance on top of everything above.</p>
+<p>A bundled script (<code>scripts/backup-brain.sh</code>) tars the brain with rotation (last 10).
+Note: when wired to Claude Code's <code>Stop</code> hook, it fires after every assistant reply
+(not only on session exit); for multi-day retention, pair it with periodic
+<code>wadachi export</code> snapshots or a cron job. Cheap insurance on top of everything above.</p>
 <h2>The philosophy, stated once</h2>
 <p>Trust in a memory system is earned by the exit, not the entrance. Plain files you
 own, snapshots you can take before anything changes, restores that are themselves

@@ -22,14 +22,15 @@ KEY="${WADACHI_DEPLOY_KEY:?missing deploy key path — set WADACHI_DEPLOY_KEY in
 VERSION=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$REPO/wadachi/__init__.py")
 [ -n "$VERSION" ] || { echo "versione non trovata"; exit 1; }
 
-# pill di versione allineata al package (edit in-place senza rename: sicura ovunque)
+# pill di versione e JSON-LD allineati al package (edit in-place senza rename: sicura ovunque)
 python3 - "$DEMO/index.html" "$VERSION" <<'EOF'
 import re, sys
 path, version = sys.argv[1], sys.argv[2]
 t = open(path).read()
 t2 = re.sub(r"PyPI · v[\d.]+", f"PyPI · v{version}", t)
+t2 = re.sub(r'"softwareVersion":"[\d.]+"', f'"softwareVersion":"{version}"', t2)
 open(path, "w").write(t2)
-print(f"  pill → PyPI · v{version}" + ("" if t != t2 else " (già allineata)"))
+print(f"  pill + JSON-LD → v{version}" + ("" if t != t2 else " (già allineate)"))
 EOF
 
 if [ "${1:-}" = "--bump" ]; then

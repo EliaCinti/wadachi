@@ -38,6 +38,11 @@ Check with `claude mcp list` — you should see `wadachi ✔ Connected`.
 
 `~/.gemini/antigravity-ide/mcp_config.json` — written by `wadachi init`; same shape.
 
+## Codex
+
+Add `wadachi` as a standard stdio MCP server in `~/.codex/config.toml` with `BRAIN_DIR`
+set in its environment (`wadachi init` does not auto-register Codex yet).
+
 ## Any other MCP client
 
 Point it at the `wadachi` executable with `BRAIN_DIR` in the environment. If your

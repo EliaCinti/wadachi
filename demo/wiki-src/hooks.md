@@ -15,7 +15,7 @@ nothing needs attention.
 | `scripts/session-weight.py` | `UserPromptSubmit` | Measures the active context from the session transcript and warns the model once per threshold band as the window fills. After a pause longer than the prompt-cache lifetime, **blocks the prompt once** (`decision: "block"`) before it hits the model, telling you how much the cold cache rewrite would cost (~20 warm turns) and whether the desk was updated on the last turn. Sending again goes through. |
 | `scripts/resume-desk.py` | `SessionStart` (`startup\|clear`) | Injects the project's open desk (objective, stopping condition, next step, last two log entries, open questions — capped around 1.2k tokens) so `/clear` picks up at the right step with zero tool calls. Outside any registered project (e.g. an editor opened on `~`), lists the five most recently updated open desks across all projects, with project and calendar age, and asks you which to resume. |
 | `scripts/statusline.sh` | `statusLine` | Shows context weight (green / yellow / red on the same thresholds), plan quota, and the prompt-cache countdown: `cache 42m`, then `cache fredda`. |
-| `scripts/backup-brain.sh` | `Stop` (`async`) | Creates a compressed snapshot of the brain directory, keeping the last 10 archives. |
+| `scripts/backup-brain.sh` | `Stop` (`async`) | Creates a compressed snapshot of the brain directory, keeping the last 10 archives. Note: Claude Code's `Stop` hook fires after each reply (not only on session exit), so pair with periodic `wadachi export` for multi-day retention. |
 
 ## Why the prompt-cache guard exists
 

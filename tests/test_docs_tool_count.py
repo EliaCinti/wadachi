@@ -72,3 +72,18 @@ def test_changelog_menu_count_matches_reality(server):
                                 "CHANGELOG.md")
     assert declared == real_menu, (
         f"CHANGELOG.md dichiara {declared} strumenti in menù, ce ne sono {real_menu}")
+
+
+def test_homepage_jsonld_and_desk_status_match_reality():
+    """W27: demo/index.html non deve contraddire la versione reale né dichiarare
+    Desk come «on the roadmap / not built yet» quando è spedito dalla v0.16.0."""
+    from wadachi import __version__
+
+    html = (ROOT / "demo" / "index.html").read_text(encoding="utf-8")
+    m = re.search(r'"softwareVersion"\s*:\s*"([^"]+)"', html)
+    assert m, "demo/index.html: campo softwareVersion assente nel JSON-LD"
+    assert m.group(1) == __version__, (
+        f"demo/index.html JSON-LD dichiara {m.group(1)}, il package è {__version__}"
+    )
+    assert "Not built yet" not in html, "demo/index.html descrive ancora Desk come non costruito"
+    assert '<h3>The desk <span class="badge">built</span></h3>' in html

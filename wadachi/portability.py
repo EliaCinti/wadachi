@@ -21,18 +21,18 @@ from pathlib import Path
 from wadachi import __version__
 
 # cosa entra nell'export: il brain vero, non le sue scorie
-_INCLUDE = ("brain.db", "global", "projects", "SCHEMA.md", "index.md", "log.md")
+_INCLUDE = ("brain.db", "global", "projects", "desks", "SCHEMA.md", "index.md", "log.md")
 # escluse deliberatamente: backups/ (matrioska) e logs/ (tecnici)
 
 
 def _read_only_stats(db: Path) -> dict:
     """Conteggi e versione schema senza mai scrivere. Tollera DB legacy/corrotti."""
-    stats = {"memories": None, "decisions": None, "schema_version": None}
+    stats = {"memories": None, "decisions": None, "desks": None, "schema_version": None}
     if not db.exists():
         return stats
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        for key, table in (("memories", "memories"), ("decisions", "decisions")):
+        for key, table in (("memories", "memories"), ("decisions", "decisions"), ("desks", "desks")):
             try:
                 stats[key] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             except sqlite3.OperationalError:
@@ -90,6 +90,7 @@ def export_brain(brain_dir: str | Path, out: str | Path | None = None) -> dict:
 
     md_files = sum(1 for d in ("global", "projects") if (brain / d).is_dir()
                    for _ in (brain / d).rglob("*.md"))
+    desk_files = sum(1 for _ in (brain / "desks").rglob("*.md")) if (brain / "desks").is_dir() else 0
     manifest = {
         "format": "wadachi-export/1",
         "exported_at": datetime.now(timezone.utc).isoformat(),
@@ -97,6 +98,7 @@ def export_brain(brain_dir: str | Path, out: str | Path | None = None) -> dict:
         "source": str(brain),
         "contents": present,
         "markdown_files": md_files,
+        "desk_files": desk_files,
         **_read_only_stats(brain / "brain.db"),
         "restore": "wadachi restore <archivio> --to <nuova-dir>",
     }

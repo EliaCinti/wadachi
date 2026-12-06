@@ -11,7 +11,7 @@ DEST="$BRAIN/backups"
 mkdir -p "$DEST"
 TS=$(date +%Y%m%d-%H%M%S)
 tar -czf "$DEST/session-$TS.tar.gz" -C "$BRAIN" \
-  brain.db global projects index.md SCHEMA.md log.md 2>/dev/null || true
+  brain.db global projects desks index.md SCHEMA.md log.md 2>/dev/null || true
 
 # rotazione: solo gli ultimi 10 backup di sessione
 ls -t "$DEST"/session-*.tar.gz 2>/dev/null | tail -n +11 | xargs rm -f 2>/dev/null || true

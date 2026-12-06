@@ -120,3 +120,53 @@ def test_restore_replace_time_machine(store, tmp_path):
     assert any("del-futuro" in n for n in names)       # e contiene la memoria persa
     assert not (pathlib_Path(store.brain_dir) / "MANIFEST.json").exists()
 
+
+def test_export_and_restore_include_desks_open_and_archived(store, tmp_path):
+    """W16/W24: export e restore devono includere i file markdown di `desks/`
+    (sia aperte sia archiviate), non solo la tabella indice in brain.db."""
+    store.register_project("proj", "", [])
+    open_d = store.open_desk("Lavoro aperto", "Obiettivo A", "fatto A", ["p1"], project="proj")
+    store.log_desk(slug=open_d["slug"], project="proj", note="nota importante")
+    done_d = store.open_desk("Lavoro chiuso", "Obiettivo B", "fatto B", ["p1"], project="proj")
+    store.close_desk(done_d["slug"], "done", project="proj")
+
+    res = export_brain(store.brain_dir, out=tmp_path / "with-desks.tar.gz")
+    m = res["manifest"]
+    assert m["desks"] == 2
+    assert m["desk_files"] == 2
+
+    with tarfile.open(res["archive"]) as tar:
+        names = tar.getnames()
+    assert f"desks/proj/{open_d['slug']}.md" in names
+    assert f"desks/proj/archived/{done_d['slug']}.md" in names
+
+    dest = tmp_path / "restored-desks"
+    restore_brain(res["archive"], to=dest)
+
+    from wadachi.store import MemoryStore
+    s2 = MemoryStore(str(dest))
+    got = s2.read_desk(open_d["slug"], project="proj")
+    assert got is not None and not got.get("missing_file")
+    assert "nota importante" in got["text"]
+    assert (dest / "desks" / "proj" / "archived" / f"{done_d['slug']}.md").exists()
+
+
+def test_restore_replace_swaps_desks_and_preserves_present_in_safety_export(store, tmp_path):
+    """W16: --replace deve sostituire anche `desks/` e salvare le scrivanie
+    più recenti nel safety_export prima di toccare il brain attivo."""
+    from wadachi.portability import restore_in_place
+    store.register_project("proj", "", [])
+    old_d = store.open_desk("Scrivania passata", "O1", "F1", ["p1"], project="proj")
+    snap = export_brain(store.brain_dir, out=tmp_path / "snap-desk.tar.gz")
+
+    new_d = store.open_desk("Scrivania futura", "O2", "F2", ["p1"], project="proj")
+    res = restore_in_place(snap["archive"], brain_dir=store.brain_dir)
+
+    from wadachi.store import MemoryStore
+    s2 = MemoryStore(str(store.brain_dir))
+    assert s2.read_desk(old_d["slug"], project="proj")["title"] == "Scrivania passata"
+    assert not (pathlib_Path(store.brain_dir) / "desks" / "proj" / f"{new_d['slug']}.md").exists()
+    with tarfile.open(res["safety_export"]) as tar:
+        names = tar.getnames()
+    assert f"desks/proj/{new_d['slug']}.md" in names
+

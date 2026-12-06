@@ -62,7 +62,12 @@ def _instrumented(fn):
             log.debug("tool %s ok (%.0f ms)", fn.__name__, (time.perf_counter() - t0) * 1000)
             return out
         except Exception:
-            log.exception("tool %s FALLITO (args=%r kwargs=%r)", fn.__name__, args, kwargs)
+            # W15: mai loggare i valori grezzi di args/kwargs (possono contenere
+            # contenuto personale o segreti) — solo nome tool, conteggio e chiavi.
+            log.exception(
+                "tool %s FALLITO (n_args=%d, kwargs_keys=%s)",
+                fn.__name__, len(args), sorted(kwargs.keys()),
+            )
             raise
     return wrapper
 

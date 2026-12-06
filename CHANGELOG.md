@@ -5,6 +5,18 @@ Format: [Keep a Changelog](https://keepachangelog.com) · versioning: [SemVer](h
 
 ## [Unreleased]
 
+### Fixed — `desks/` inclusa in export/restore/backup e redazione log (`W15`, `W16`)
+
+- **`wadachi export` / `restore` / `backup-brain.sh`:** inclusa la cartella
+  `desks/` (scrivanie aperte e archiviate) in `_INCLUDE` di `portability.py`
+  (con conteggi `desks` e `desk_files` in `MANIFEST.json`) e in
+  `scripts/backup-brain.sh`.
+- **Nessun segreto nei log (`W15`):** `_instrumented` in `server.py` non
+  logga più `args=%r kwargs=%r` in chiaro su eccezione (solo nome tool,
+  conteggio e chiavi); aggiunto `RedactingFormatter` in `wadachi/log.py` che
+  maschera Bearer JWT, chiavi API, password e blocchi PEM su `stderr` e
+  `logs/wadachi.log`.
+
 ## [0.17.1] — 2026-11-25
 
 ### Fixed — percorsi Windows (`\`) portabili nel database

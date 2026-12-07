@@ -287,6 +287,15 @@ def main() -> int:
         default=(int(os.environ["WADACHI_ADMIN_UID"]) if os.environ.get("WADACHI_ADMIN_UID") else None),
         help="UID ammesso su admin socket (default: $WADACHI_ADMIN_UID)",
     )
+    p_srv.add_argument("--op-gid", type=int, default=None,
+                       help="gruppo della directory del socket operativo, es. paios-broker "
+                            "(default: $WADACHI_OP_GID)")
+    p_srv.add_argument("--admin-gid", type=int, default=None,
+                       help="gruppo della directory del socket admin, es. paios-supervisor "
+                            "(default: $WADACHI_ADMIN_GID)")
+    p_srv.add_argument("--service-uid", type=int, default=None,
+                       help="UID atteso del servizio, owner delle directory (default: $WADACHI_SERVICE_UID "
+                            "o EUID del processo)")
     p_srv.add_argument("--tombstone-log", default=None,
                        help="registro tombstone esterno, fuori dal brain (default: $WADACHI_TOMBSTONE_LOG)")
     p_srv.add_argument("--init-tombstone-log", action="store_true",

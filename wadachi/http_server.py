@@ -105,37 +105,6 @@ def get_peer_uid(sock: socket.socket) -> int:
     return int(uid)
 
 
-def verify_uds_directory(
-    sock_path: str | Path,
-    *,
-    expected_owner_uid: int | None = None,
-    expected_mode: int = 0o750,
-) -> None:
-    """§2.1.2: fail-closed se la directory UDS non esiste o ha owner/permessi inattesi."""
-    sp = Path(sock_path)
-    parent = sp.parent
-    if not parent.is_dir():
-        raise PermissionError(f"directory UDS mancante: {parent}")
-    st = os.lstat(parent)
-    if stat.S_ISLNK(st.st_mode):
-        raise PermissionError(f"directory UDS non può essere un symlink: {parent}")
-    mode = stat.S_IMODE(st.st_mode)
-    if mode != expected_mode:
-        raise PermissionError(
-            f"permessi directory UDS non sicuri ({oct(mode)} != {oct(expected_mode)}): {parent}"
-        )
-    if expected_owner_uid is not None and st.st_uid != expected_owner_uid:
-        raise PermissionError(
-            f"owner directory UDS inatteso ({st.st_uid} != {expected_owner_uid}): {parent}"
-        )
-    if sp.exists():
-        sst = os.lstat(sp)
-        if not stat.S_ISSOCK(sst.st_mode):
-            raise PermissionError(f"percorso socket occupato da file non-socket: {sp}")
-        if expected_owner_uid is not None and sst.st_uid != expected_owner_uid:
-            raise PermissionError(f"owner socket esistente inatteso: {sp}")
-
-
 def validate_dev_tcp_allowed(brain_dir: str | Path) -> None:
     """§2.3: `--dev-tcp` vietato in produzione o senza marker `.synthetic-brain`."""
     if os.environ.get("WADACHI_ENV", "").strip().lower() == "production":
@@ -1110,46 +1079,71 @@ class PeerEnforcingUDSSocket(socket.socket):
         return conn, addr
 
 
-class _UDSPeerVerifiedMiddleware:
-    """Inietta `scope['peer_uid']` sulle connessioni già validate da `PeerEnforcingUDSSocket`."""
-
-    def __init__(self, app, verified_uid: int | None):
-        self.app = app
-        self.verified_uid = verified_uid
-
-    async def __call__(self, scope, receive, send):
-        if self.verified_uid is not None and scope.get("type") == "http":
-            scope = dict(scope)
-            scope.setdefault("peer_uid", self.verified_uid)
-        await self.app(scope, receive, send)
-
-
-def _bind_uds_socket(
-    path: str | Path,
+def build_uds_servers(
+    ctx: ServerContext,
     *,
-    mode: int = 0o660,
-    expected_uid: int | None = None,
-    plane: str = "op",
-    server_store: ServerStore | None = None,
-) -> socket.socket:
-    sp = Path(path)
-    if sp.exists():
-        sp.unlink()
-    if server_store is not None:
-        sock: socket.socket = PeerEnforcingUDSSocket(
-            expected_uid=expected_uid, plane=plane, server_store=server_store
-        )
-    else:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    old_umask = os.umask(0o077)
+    op_socket: str | Path,
+    admin_socket: str | Path,
+    op_gid: int | None,
+    admin_gid: int | None,
+    service_uid: int | None = None,
+    production: bool = False,
+    log_level: str = "warning",
+):
+    """§2.1 (W11-08): layout verificato, socket legati e server uvicorn pronti.
+
+    Restituisce `[(server, socket), (server, socket)]` per op e admin. Nessun
+    bind avviene se una sola precondizione fallisce.
+    """
+    import uvicorn
+
+    from wadachi.uds_layout import (
+        PlaneSpec,
+        UdsLayoutError,
+        bind_plane_socket,
+        make_peer_checked_protocol,
+        validate_layout,
+    )
+
+    missing = [
+        name for name, val in (
+            ("UID peer operativo", ctx.allowed_op_uid), ("UID peer admin", ctx.allowed_admin_uid),
+            ("gruppo operativo", op_gid), ("gruppo admin", admin_gid),
+        ) if val is None
+    ]
+    if missing:
+        raise UdsLayoutError(f"Server Mode su UDS richiede: {', '.join(missing)} (§2.1)")
+    euid = os.geteuid()
+    svc = euid if service_uid is None else int(service_uid)
+    if svc != euid:
+        raise UdsLayoutError(f"il processo gira come {euid}, atteso l'account del servizio {svc}")
+
+    op_spec = PlaneSpec("op", Path(op_socket), int(ctx.allowed_op_uid), int(op_gid))
+    ad_spec = PlaneSpec("admin", Path(admin_socket), int(ctx.allowed_admin_uid), int(admin_gid))
+    real_op, real_ad = validate_layout(op_spec, ad_spec, service_uid=svc, strict_identities=production)
+
+    op_sock = bind_plane_socket(
+        op_spec, real_op, service_uid=svc,
+        sock=PeerEnforcingUDSSocket(expected_uid=op_spec.peer_uid, plane="op", server_store=ctx.store),
+    )
     try:
-        sock.bind(str(sp))
-        os.chmod(sp, mode)
-    finally:
-        os.umask(old_umask)
-    sock.listen(128)
-    sock.setblocking(False)
-    return sock
+        ad_sock = bind_plane_socket(
+            ad_spec, real_ad, service_uid=svc,
+            sock=PeerEnforcingUDSSocket(expected_uid=ad_spec.peer_uid, plane="admin", server_store=ctx.store),
+        )
+    except BaseException:
+        op_sock.close()
+        (real_op / op_spec.socket_path.name).unlink(missing_ok=True)
+        raise
+
+    out = []
+    for spec, app, sock in (
+        (op_spec, create_op_app(ctx), op_sock),
+        (ad_spec, create_admin_app(ctx), ad_sock),
+    ):
+        proto = make_peer_checked_protocol(expected_uid=spec.peer_uid, plane=spec.plane, server_store=ctx.store)
+        out.append((uvicorn.Server(uvicorn.Config(app, http=proto, log_level=log_level)), sock))
+    return out
 
 
 async def run_dual_server(
@@ -1159,13 +1153,13 @@ async def run_dual_server(
     admin_socket: str | None = None,
     dev_tcp: str | None = None,
     dev_admin_tcp: str | None = None,
-    expected_dir_owner_uid: int | None = None,
+    op_gid: int | None = None,
+    admin_gid: int | None = None,
+    service_uid: int | None = None,
+    production: bool = False,
 ) -> None:
     """Avvia i due listener ASGI (op + admin) in un unico event loop con SIGHUP reload."""
     import uvicorn
-
-    op_app = create_op_app(ctx)
-    admin_app = create_admin_app(ctx)
 
     loop = asyncio.get_running_loop()
     try:
@@ -1173,52 +1167,35 @@ async def run_dual_server(
     except (NotImplementedError, ValueError):
         pass
 
-    servers: list[uvicorn.Server] = []
-    bound_sockets: list[socket.socket] = []
-
     if dev_tcp or dev_admin_tcp:
+        if production:
+            raise PermissionError("--dev-tcp vietato con WADACHI_ENV=production")
         validate_dev_tcp_allowed(ctx.store.brain_dir)
         op_host, op_port_s = (dev_tcp or "127.0.0.1:8765").rsplit(":", 1)
         ad_host, ad_port_s = (dev_admin_tcp or "127.0.0.1:8766").rsplit(":", 1)
         if op_host not in ("127.0.0.1", "localhost") or ad_host not in ("127.0.0.1", "localhost"):
             raise PermissionError("--dev-tcp consente solo bind loopback (127.0.0.1)")
-        servers.append(uvicorn.Server(uvicorn.Config(op_app, host=op_host, port=int(op_port_s), log_level="warning")))
-        servers.append(uvicorn.Server(uvicorn.Config(admin_app, host=ad_host, port=int(ad_port_s), log_level="warning")))
+        servers = [
+            uvicorn.Server(uvicorn.Config(create_op_app(ctx), host=op_host, port=int(op_port_s), log_level="warning")),
+            uvicorn.Server(uvicorn.Config(create_admin_app(ctx), host=ad_host, port=int(ad_port_s), log_level="warning")),
+        ]
         await asyncio.gather(*(s.serve() for s in servers))
         return
 
     if not op_socket or not admin_socket:
-        raise ValueError("in produzione servono sia --op-socket sia --admin-socket")
+        raise ValueError("in Server Mode servono sia --op-socket sia --admin-socket")
 
-    verify_uds_directory(op_socket, expected_owner_uid=expected_dir_owner_uid)
-    verify_uds_directory(admin_socket, expected_owner_uid=expected_dir_owner_uid)
-
-    op_sock = _bind_uds_socket(
-        op_socket,
-        mode=0o660,
-        expected_uid=ctx.allowed_op_uid,
-        plane="op",
-        server_store=ctx.store,
+    pairs = build_uds_servers(
+        ctx,
+        op_socket=op_socket,
+        admin_socket=admin_socket,
+        op_gid=op_gid,
+        admin_gid=admin_gid,
+        service_uid=service_uid,
+        production=production,
     )
-    ad_sock = _bind_uds_socket(
-        admin_socket,
-        mode=0o660,
-        expected_uid=ctx.allowed_admin_uid,
-        plane="admin",
-        server_store=ctx.store,
-    )
-    bound_sockets.extend([op_sock, ad_sock])
-
-    op_wrapped = _UDSPeerVerifiedMiddleware(op_app, ctx.allowed_op_uid)
-    ad_wrapped = _UDSPeerVerifiedMiddleware(admin_app, ctx.allowed_admin_uid)
-
-    op_srv = uvicorn.Server(uvicorn.Config(op_wrapped, log_level="warning"))
-    ad_srv = uvicorn.Server(uvicorn.Config(ad_wrapped, log_level="warning"))
     try:
-        await asyncio.gather(
-            op_srv.serve(sockets=[op_sock]),
-            ad_srv.serve(sockets=[ad_sock]),
-        )
+        await asyncio.gather(*(srv.serve(sockets=[sock]) for srv, sock in pairs))
     finally:
-        for s in bound_sockets:
-            s.close()
+        for _srv, sock in pairs:
+            sock.close()

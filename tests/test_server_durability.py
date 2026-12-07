@@ -271,8 +271,10 @@ def test_w11_02_production_entry_point_requires_external_log(tmp_path, monkeypat
     h = ServerHarness(tmp_path)
     args = SimpleNamespace(
         brain_dir=str(tmp_path / "fresh"), broker_keyring=str(h.broker_jwks_path),
-        sovereign_keyring=str(h.sovereign_jwks_path), op_socket=None, admin_socket=None,
-        op_uid=None, admin_uid=None, dev_tcp=None, dev_admin_tcp=None,
+        sovereign_keyring=str(h.sovereign_jwks_path),
+        op_socket="/run/w/op/op.sock", admin_socket="/run/w/admin/admin.sock",
+        op_uid=601, admin_uid=602, op_gid=701, admin_gid=702,
+        dev_tcp=None, dev_admin_tcp=None,
         tombstone_log=None, init_tombstone_log=False,
     )
     monkeypatch.delenv("WADACHI_TOMBSTONE_LOG", raising=False)

@@ -21,13 +21,11 @@ from starlette.testclient import TestClient
 
 from tests.server_test_helpers import ServerHarness
 from wadachi.http_server import (
-    _UDSPeerVerifiedMiddleware,
-    _bind_uds_socket,
+    build_uds_servers,
     check_peer_uid_policy,
     create_op_app,
     get_peer_uid,
     validate_dev_tcp_allowed,
-    verify_uds_directory,
 )
 from wadachi.portability import export_brain, restore_brain
 from wadachi.remote_adapter import RemoteAdapter
@@ -37,32 +35,7 @@ from wadachi.server_store import ServerStore
 # ── §2 UDS reali, getpeereid(), directory fail-closed, --dev-tcp ──
 
 def test_uds_directory_fail_closed_and_dev_tcp_guards(tmp_path, monkeypatch):
-    # Directory mancante → errore
-    with pytest.raises(PermissionError):
-        verify_uds_directory(tmp_path / "missing" / "op.sock")
-
-    # Directory con permessi 0755 (non 0750) → errore
-    bad_dir = tmp_path / "bad_perm"
-    bad_dir.mkdir(mode=0o755)
-    os.chmod(bad_dir, 0o755)
-    with pytest.raises(PermissionError):
-        verify_uds_directory(bad_dir / "op.sock")
-
-    # Symlink → errore
-    real_dir = tmp_path / "real_dir"
-    real_dir.mkdir(mode=0o750)
-    os.chmod(real_dir, 0o750)
-    link_dir = tmp_path / "link_dir"
-    link_dir.symlink_to(real_dir)
-    with pytest.raises(PermissionError):
-        verify_uds_directory(link_dir / "op.sock")
-
-    # Directory 0750 + owner corrente → OK
-    verify_uds_directory(real_dir / "op.sock", expected_owner_uid=os.getuid())
-    # Owner diverso → errore
-    with pytest.raises(PermissionError):
-        verify_uds_directory(real_dir / "op.sock", expected_owner_uid=os.getuid() + 1)
-
+    # Le prove negative complete del layout UDS (W11-08) sono in test_server_uds_layout.py
     # --dev-tcp: rifiutato senza .synthetic-brain e con WADACHI_ENV=production
     no_marker = tmp_path / "real_brain"
     no_marker.mkdir()
@@ -102,60 +75,56 @@ def test_get_peer_uid_via_socketpair_and_policy_audit(tmp_path):
 
 
 def test_real_uds_peer_uid_accept_and_reject_with_audit(tmp_path):
-    """§2.1: vero socket UDS + `getpeereid()` al momento di `accept()` su macOS/Linux."""
+    """§2.1: listener reali costruiti dal normale launcher (`build_uds_servers`).
+
+    Piano op: peer = questo UID → 200 (l'UID nello scope è quello letto sulla
+    connessione). Piano admin configurato per un altro UID → connessione chiusa
+    prima dell'HTTP e `PEER_REJECTED` in audit. Un solo account sul Mac di
+    sviluppo: nessuna prova cross-UID reale (limite dichiarato).
+    """
+    from uds_fixtures import uds_root
+
     h = ServerHarness(tmp_path)
-    # Path breve in /tmp per rispettare il limite di 104 byte di AF_UNIX su macOS
-    short_dir = Path(tempfile.mkdtemp(prefix="wdc-uds-", dir="/tmp"))
-    os.chmod(short_dir, 0o750)
-    ok_sock_path = short_dir / "op-ok.sock"
-    rej_sock_path = short_dir / "op-rej.sock"
-
     my_uid = os.getuid()
-    h.ctx.allowed_op_uid = my_uid
+    with uds_root() as (root, gid_op, gid_admin):
+        h.ctx.allowed_op_uid = my_uid
+        h.ctx.allowed_admin_uid = my_uid + 99999
+        pairs = build_uds_servers(
+            h.ctx,
+            op_socket=root / "op" / "op.sock",
+            admin_socket=root / "admin" / "admin.sock",
+            op_gid=gid_op,
+            admin_gid=gid_admin,
+            log_level="critical",
+        )
 
-    ok_sock = _bind_uds_socket(ok_sock_path, mode=0o660, expected_uid=my_uid, plane="op", server_store=h.store)
-    rej_sock = _bind_uds_socket(rej_sock_path, mode=0o660, expected_uid=my_uid + 99999, plane="op", server_store=h.store)
+        async def _run_test():
+            tasks = [asyncio.create_task(srv.serve(sockets=[sock])) for srv, sock in pairs]
+            for _ in range(100):
+                if all(srv.started for srv, _ in pairs):
+                    break
+                await asyncio.sleep(0.05)
+            try:
+                async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(root / "op" / "op.sock"))) as client:
+                    r = await client.get("http://localhost/v1/health")
+                    assert r.status_code == 200
+                    assert r.json() == {"status": "ok"}
+                with pytest.raises((httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError, OSError)):
+                    async with httpx.AsyncClient(
+                        transport=httpx.AsyncHTTPTransport(uds=str(root / "admin" / "admin.sock"))
+                    ) as client:
+                        await client.get("http://localhost/v1/health")
+            finally:
+                for srv, _ in pairs:
+                    srv.should_exit = True
+                await asyncio.gather(*tasks)
 
-    app_ok = _UDSPeerVerifiedMiddleware(create_op_app(h.ctx), my_uid)
-    app_rej = _UDSPeerVerifiedMiddleware(create_op_app(h.ctx), my_uid + 99999)
+        try:
+            asyncio.run(_run_test())
+        finally:
+            for _, sock in pairs:
+                sock.close()
 
-    srv_ok = uvicorn.Server(uvicorn.Config(app_ok, log_level="critical"))
-    srv_rej = uvicorn.Server(uvicorn.Config(app_rej, log_level="critical"))
-
-    async def _run_test():
-        t1 = asyncio.create_task(srv_ok.serve(sockets=[ok_sock]))
-        t2 = asyncio.create_task(srv_rej.serve(sockets=[rej_sock]))
-        # Attendi avvio server
-        for _ in range(50):
-            if srv_ok.started and srv_rej.started:
-                break
-            await asyncio.sleep(0.05)
-
-        # 1. Peer con UID autorizzato → 200 OK
-        async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(ok_sock_path))) as client:
-            r = await client.get("http://localhost/v1/health")
-            assert r.status_code == 200
-            assert r.json() == {"status": "ok"}
-
-        # 2. Peer con UID NON autorizzato → connessione chiusa subito prima dell'HTTP!
-        with pytest.raises((httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError, OSError)):
-            async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(rej_sock_path))) as client:
-                await client.get("http://localhost/v1/health")
-
-        srv_ok.should_exit = True
-        srv_rej.should_exit = True
-        await asyncio.gather(t1, t2)
-
-    try:
-        asyncio.run(_run_test())
-    finally:
-        ok_sock.close()
-        rej_sock.close()
-        for p in (ok_sock_path, rej_sock_path):
-            p.unlink(missing_ok=True)
-        short_dir.rmdir()
-
-    # Verifica AuditEvent PEER_REJECTED registrato nel DB!
     events = h.store.pull_audit_events(after_seq=0, limit=500)
     assert any(e["operation"] == "PEER_REJECTED" and e["result"] == "deny" for e in events)
 

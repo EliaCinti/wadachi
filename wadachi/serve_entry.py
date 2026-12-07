@@ -91,6 +91,17 @@ def validate_config(cfg: ServeConfig) -> None:
             "WADACHI_TOMBSTONE_LOG (o --tombstone-log) obbligatorio: il registro tombstone "
             "vive fuori dal brain (§7.3, ADR 0002)"
         )
+    if not (cfg.dev_tcp or cfg.dev_admin_tcp):
+        # UDS: la verifica del peer è obbligatoria su entrambi i piani (§2.1.1)
+        missing = [
+            name for name, val in (
+                ("--op-socket", cfg.op_socket), ("--admin-socket", cfg.admin_socket),
+                ("--op-uid", cfg.op_uid), ("--admin-uid", cfg.admin_uid),
+                ("--op-gid", cfg.op_gid), ("--admin-gid", cfg.admin_gid),
+            ) if val is None
+        ]
+        if missing:
+            raise ServeConfigError(f"Server Mode su UDS richiede: {', '.join(missing)} (§2.1)")
     if cfg.production:
         if cfg.dev_tcp or cfg.dev_admin_tcp:
             raise ServeConfigError("--dev-tcp vietato con WADACHI_ENV=production")
@@ -164,6 +175,10 @@ def serve_main(args, *, default_brain: Path | None = None) -> int:
             admin_socket=cfg.admin_socket,
             dev_tcp=cfg.dev_tcp,
             dev_admin_tcp=cfg.dev_admin_tcp,
+            op_gid=cfg.op_gid,
+            admin_gid=cfg.admin_gid,
+            service_uid=cfg.service_uid,
+            production=cfg.production,
         )
     )
     return 0

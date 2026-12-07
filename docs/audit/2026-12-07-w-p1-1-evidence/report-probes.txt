@@ -1,0 +1,23 @@
+# commit 80636c7517eebdb030e035653dd9f8a56c143d0a — prove del report adattate (vedi probes/)
+workers=1 created=1 files=1 audit=OK
+workers=4 created=4 files=4 audit=OK
+workers=8 created=8 files=8 audit=OK
+before-db child=73 rows=0 md=0 tmp=0 journal=[]
+after-db child=73 rows=1 md=1 tmp=0 journal=['done']
+tombstones after restart: db 1 external log exists True
+delete-postcommit child=73 rows=0 md=0 tmp=0 journal=['done', 'done']
+same-title 201 201 records 2 paths 2
+MCP initialize 200
+OCC 1 200
+OCC 2 409
+OCC conflict audit entries 1
+same STOP 1 epoch 2
+same STOP 2 epoch 2
+adapter: forwarded without Authorization; local brain absent
+adapter endpoint unix:///var/run/paios/wadachi-op.sock development refused
+adapter endpoint unix:///tmp/b/memory.sock production refused
+adapter endpoint http://127.0.0.1:9 development refused
+Darwin socketpair: peer EUID verified
+dev_tcp guard False development False
+dev_tcp guard True production False
+dev_tcp guard True development True

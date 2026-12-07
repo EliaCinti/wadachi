@@ -1,0 +1,19 @@
+workers=1 created=1 files=1 audit=OK
+workers=4 created=4 files=4 audit=OK
+workers=8 created=8 files=8 audit=OK
+before-db child=73 rows=0 md=0 tmp=1 journal=[]
+after-db child=73 rows=1 md=1 tmp=0 journal=['done']
+tombstones after restart: db 1 external log exists False
+delete-postcommit child=73 rows=0 md=0 tmp=0 journal=['done', 'done']
+same-title 201 201 records 2 paths 1
+MCP initialize 400
+OCC 1 200
+OCC 2 409
+OCC conflict audit entries 0
+same STOP 1 epoch 2
+same STOP 2 epoch 3
+adapter: forwarded without Authorization; local brain absent
+Darwin socketpair: peer EUID verified
+dev_tcp guard False development False
+dev_tcp guard True production False
+dev_tcp guard True development True

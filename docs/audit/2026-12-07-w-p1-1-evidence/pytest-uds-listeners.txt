@@ -1,0 +1,9 @@
+# commit 80636c7517eebdb030e035653dd9f8a56c143d0a — listener UDS reali (bind consentito su questo host)
+tests/test_server_uds_and_recovery.py::test_real_uds_peer_uid_accept_and_reject_with_audit PASSED [ 14%]
+tests/test_server_uds_and_recovery.py::test_remote_adapter_mediates_without_lease_token PASSED [ 28%]
+tests/test_server_uds_layout.py::test_protocol_injects_observed_peer_and_rejects_before_http PASSED [ 42%]
+tests/test_server_mcp_e2e.py::test_official_mcp_client_over_stdio_adapter_and_broker PASSED [ 57%]
+tests/test_server_mcp_e2e.py::test_real_revocation_during_slow_mcp_read PASSED [ 71%]
+tests/test_server_mcp_e2e.py::test_real_stop_during_slow_mcp_write PASSED [ 85%]
+tests/test_server_mcp_e2e.py::test_sse_slot_held_until_stream_ends PASSED [100%]
+========================= 7 passed, 1 warning in 3.21s =========================

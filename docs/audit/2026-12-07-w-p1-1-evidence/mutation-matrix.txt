@@ -1,0 +1,74 @@
+# 2026-12-07T13:51:57Z — Darwin 27.0.0 arm64
+== correzione c8d1ef5 · test eseguiti su 725ce9c
+FAILED tests/test_server_durability.py::test_w11_04_crash_before_commit_leaves_nothing
+FAILED tests/test_server_durability.py::test_w11_04_crash_after_commit_rolls_forward_verified
+FAILED tests/test_server_durability.py::test_w11_04_missing_temp_is_regenerated_from_canonical_db
+FAILED tests/test_server_durability.py::test_w11_04_recovery_after_restore_into_other_directory
+FAILED tests/test_server_durability.py::test_w11_04_journal_path_outside_brain_keeps_gate_closed
+FAILED tests/test_server_durability.py::test_w11_01_crash_after_log_append_completes_delete_at_restart
+FAILED tests/test_server_durability.py::test_w11_01_crash_after_commit_finishes_file_removal
+FAILED tests/test_server_durability.py::test_w11_01_commit_failure_writes_void_and_keeps_record
+FAILED tests/test_server_durability.py::test_w11_01_unwritable_log_refuses_delete_without_effects
+FAILED tests/test_server_durability.py::test_w11_01_restore_older_snapshot_after_delete_never_resurrects
+FAILED tests/test_server_durability.py::test_w11_02_missing_log_at_new_destination_keeps_operational_plane_closed
+FAILED tests/test_server_durability.py::test_w11_02_corrupt_or_foreign_or_truncated_log_keeps_gate_closed
+FAILED tests/test_server_durability.py::test_w11_02_production_entry_point_requires_external_log
+FAILED tests/test_server_durability.py::test_w11_03_same_title_gets_distinct_files_and_independent_lifecycle
+FAILED tests/test_server_durability.py::test_w11_03_preexisting_collision_is_detected_at_startup
+FAILED tests/test_server_durability.py::test_w11_15_purge_and_compaction_respect_minimum_retention
+FAILED tests/test_server_durability.py::test_w11_15_production_refuses_shorter_retention
+17 failed, 1 warning in 6.59s
+== correzione babdf3e · test eseguiti su c8d1ef5
+FAILED tests/test_server_control_plane.py::test_heartbeat_body_must_match_signed_command_without_mutation
+FAILED tests/test_server_control_plane.py::test_revocation_applies_only_signed_targets
+FAILED tests/test_server_control_plane.py::test_stop_and_resume_bind_body_to_signed_command
+FAILED tests/test_server_control_plane.py::test_out_of_order_and_duplicate_revocations_survive_restart
+FAILED tests/test_server_control_plane.py::test_lease_revocation_expiry_is_monotone
+FAILED tests/test_server_control_plane.py::test_duplicate_stop_keeps_epoch_and_identity_also_after_restart
+FAILED tests/test_server_control_plane.py::test_jws_double_error_vectors_follow_normative_order
+FAILED tests/test_server_control_plane.py::test_policy_header_checked_after_dynamic_steps_rest_and_mcp
+8 failed, 1 warning in 0.83s
+== correzione 8efdd0b · test eseguiti su babdf3e
+PASSED tests/test_server_work_limits.py::test_body_limit_enforced_while_reading
+FAILED tests/test_server_work_limits.py::test_body_reader_stops_at_first_byte_over_limit
+FAILED tests/test_server_work_limits.py::test_declared_oversize_content_length_rejected_without_reading
+FAILED tests/test_server_work_limits.py::test_timeout_keeps_slot_until_thread_ends
+FAILED tests/test_server_work_limits.py::test_write_past_deadline_rolls_back_after_503
+FAILED tests/test_server_work_limits.py::test_real_revocation_during_slow_write_aborts_commit
+FAILED tests/test_server_work_limits.py::test_real_stop_during_slow_write_and_delete
+6 failed, 1 passed, 1 warning in 50.97s
+== correzione 3b78639 · test eseguiti su 8efdd0b
+ERROR tests/test_server_uds_layout.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 0.70s
+== correzione c10ffa8 · test eseguiti su 3b78639
+ERROR tests/test_server_keyrings.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 0.67s
+== correzione 1393d5d · test eseguiti su c10ffa8
+FAILED tests/test_server_scope_ranking.py::test_out_of_scope_corpus_does_not_change_in_scope_ranking
+FAILED tests/test_server_scope_ranking.py::test_context_pack_uses_one_snapshot_without_unchecked_second_read
+FAILED tests/test_server_scope_ranking.py::test_graph_neighbours_built_from_authorized_nodes_only
+3 failed, 1 warning in 1.09s
+== correzione f6676df · test eseguiti su 1393d5d
+FAILED tests/test_server_labels_and_acl.py::test_patch_applies_high_water_of_the_writing_grant
+FAILED tests/test_server_labels_and_acl.py::test_desk_visibility_checked_before_revision
+FAILED tests/test_server_labels_and_acl.py::test_desk_update_raises_label_and_namespace_collision_is_404
+FAILED tests/test_server_labels_and_acl.py::test_idempotent_replay_reauthorized_on_current_object_state
+4 failed, 1 warning in 0.74s
+== correzione 67dc110 · test eseguiti su f6676df
+PASSED tests/test_server_audit_chain.py::test_lease_revoked_before_commit_is_audited_exactly_once
+FAILED tests/test_server_audit_chain.py::test_write_denials_survive_rollback_once
+FAILED tests/test_server_audit_chain.py::test_independent_verifier_and_tampering
+FAILED tests/test_server_audit_chain.py::test_renumbered_seq_breaks_hash - as...
+3 failed, 1 passed, 1 warning in 0.80s
+== correzione 80636c7 · test eseguiti su 67dc110
+ERROR tests/test_server_mcp_lifecycle.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 warning, 1 error in 0.71s
+== correzione 80636c7 · test eseguiti su 67dc110
+FAILED tests/test_server_mcp_e2e.py::test_official_mcp_client_over_stdio_adapter_and_broker
+FAILED tests/test_server_mcp_e2e.py::test_real_revocation_during_slow_mcp_read
+FAILED tests/test_server_mcp_e2e.py::test_real_stop_during_slow_mcp_write - A...
+FAILED tests/test_server_mcp_e2e.py::test_sse_slot_held_until_stream_ends - a...
+4 failed, 1 warning in 91.87s (0:01:31)

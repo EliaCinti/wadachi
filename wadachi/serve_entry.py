@@ -118,7 +118,7 @@ def validate_config(cfg: ServeConfig) -> None:
 
 def build_server(cfg: ServeConfig):
     """Costruisce store + contesto. Il gate di integrità gira dentro `ServerStore`."""
-    from wadachi.auth import Ed25519Keyring, KeyringError
+    from wadachi.auth import KeyringError, load_keyring_pair
     from wadachi.http_server import ServerContext
     from wadachi.server_store import ServerStore
 
@@ -130,8 +130,7 @@ def build_server(cfg: ServeConfig):
         tombstone_log_init=cfg.init_tombstone_log,
     )
     try:
-        bk = Ed25519Keyring.from_file(cfg.broker_keyring)
-        sk = Ed25519Keyring.from_file(cfg.sovereign_keyring)
+        bk, sk = load_keyring_pair(cfg.broker_keyring, cfg.sovereign_keyring, production=cfg.production)
     except KeyringError:
         sstore.force_emergency_stop_on_keyring_error()
         raise
@@ -143,6 +142,7 @@ def build_server(cfg: ServeConfig):
         sovereign_keyring_path=cfg.sovereign_keyring,
         allowed_op_uid=cfg.op_uid,
         allowed_admin_uid=cfg.admin_uid,
+        production=cfg.production,
     )
 
 

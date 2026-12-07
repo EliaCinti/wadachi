@@ -51,6 +51,7 @@ from wadachi.auth import (
     KeyringError,
     LeaseClaims,
     extract_signed_command,
+    load_keyring_pair,
     parse_and_validate_lease,
     verify_admin_jws,
     verify_emergency_stop_jws,
@@ -188,10 +189,12 @@ class ServerContext:
         max_concurrent_per_sub: int = MAX_CONCURRENT_PER_SUB,
         pre_response_hook: Callable[[LeaseClaims], None] | None = None,
         op_timeout_s: float = OP_TIMEOUT_SECONDS,
+        production: bool = False,
     ):
         self.store = server_store
-        self.broker_keyring = broker_keyring
-        self.sovereign_keyring = sovereign_keyring
+        # La coppia di ring si pubblica sempre insieme (W11-09)
+        self._keyrings: tuple[Ed25519Keyring, Ed25519Keyring] = (broker_keyring, sovereign_keyring)
+        self.production = production
         self.broker_keyring_path = broker_keyring_path
         self.sovereign_keyring_path = sovereign_keyring_path
         self.allowed_op_uid = allowed_op_uid
@@ -201,16 +204,32 @@ class ServerContext:
         self.pre_response_hook = pre_response_hook
         self.op_timeout_s = float(op_timeout_s)
 
+    @property
+    def broker_keyring(self) -> Ed25519Keyring:
+        return self._keyrings[0]
+
+    @property
+    def sovereign_keyring(self) -> Ed25519Keyring:
+        return self._keyrings[1]
+
     def reload_keyrings(self) -> None:
-        """§3.8: ricarica keyring su SIGHUP; errore → EMERGENCY_STOP (fail-closed)."""
+        """§3.8: ricarica su SIGHUP, tutta o niente; errore → EMERGENCY_STOP (fail-closed).
+
+        Entrambi i ring si caricano e si verificano come coppia prima di
+        sostituire qualcosa: un errore sul secondo non lascia mai il primo già
+        ruotato (W11-09).
+        """
+        if not self.broker_keyring_path or not self.sovereign_keyring_path:
+            self.store.force_emergency_stop_on_keyring_error()
+            raise KeyringError("ricarica keyring senza entrambi i percorsi configurati")
         try:
-            if self.broker_keyring_path:
-                self.broker_keyring = Ed25519Keyring.from_file(self.broker_keyring_path)
-            if self.sovereign_keyring_path:
-                self.sovereign_keyring = Ed25519Keyring.from_file(self.sovereign_keyring_path)
+            pair = load_keyring_pair(
+                self.broker_keyring_path, self.sovereign_keyring_path, production=self.production
+            )
         except KeyringError:
             self.store.force_emergency_stop_on_keyring_error()
             raise
+        self._keyrings = pair
 
 
 # ── Helper HTTP comuni ────────────────────────────────────────

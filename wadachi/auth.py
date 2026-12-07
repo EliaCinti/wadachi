@@ -97,13 +97,22 @@ class Ed25519Keyring:
         return cls(keys, source=source)
 
     @classmethod
-    def from_file(cls, path: str | Path) -> "Ed25519Keyring":
+    def from_file(cls, path: str | Path, *, production: bool = False) -> "Ed25519Keyring":
+        """§3.8 (W11-09): il file si apre senza seguire symlink e si controlla
+        sullo stesso descrittore da cui si legge (nessuna finestra fra controllo e uso)."""
         p = Path(path)
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
+            data = json.loads(_read_protected_file(p, production=production).decode("utf-8"))
+        except KeyringError:
+            raise
         except Exception as exc:
             raise KeyringError(f"impossibile leggere keyring {p}: {exc}") from exc
         return cls.from_jwks_dict(data, source=str(p))
+
+    def raw_public_keys(self) -> dict[str, bytes]:
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        return {kid: k.public_bytes(Encoding.Raw, PublicFormat.Raw) for kid, k in self._keys.items()}
 
     def get(self, kid: str) -> Ed25519PublicKey | None:
         return self._keys.get(kid)
@@ -111,6 +120,83 @@ class Ed25519Keyring:
     @property
     def kids(self) -> list[str]:
         return sorted(self._keys.keys())
+
+
+MAX_KEYRING_BYTES = 64 * 1024
+
+
+def _read_protected_file(path: Path, *, production: bool) -> bytes:
+    """Lettura di un keyring pubblico con i controlli del §3.8.
+
+    Sempre: `O_NOFOLLOW`, file regolare, nessun bit di scrittura per gruppo o
+    altri, owner root o il processo stesso, dimensione limitata.
+    Produzione: owner root (`root:wheel 0444` nel contratto) e antenati di
+    root non scrivibili da altri: l'account del servizio non può né
+    modificare il file né sostituirlo rinominando una directory.
+    """
+    import os
+    import stat as st_mod
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise KeyringError(f"keyring non apribile (symlink o mancante?) {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not st_mod.S_ISREG(st.st_mode):
+            raise KeyringError(f"keyring non è un file regolare: {path}")
+        if st.st_mode & (st_mod.S_IWGRP | st_mod.S_IWOTH):
+            raise KeyringError(f"keyring scrivibile da gruppo o altri ({oct(st_mod.S_IMODE(st.st_mode))}): {path}")
+        allowed_owners = {0} if production else {0, os.geteuid()}
+        if st.st_uid not in allowed_owners:
+            raise KeyringError(f"owner del keyring non fidato ({st.st_uid}): {path}")
+        if production and st.st_mode & st_mod.S_IWUSR:
+            raise KeyringError(f"keyring di produzione non deve essere scrivibile (atteso 0444): {path}")
+        if st.st_size > MAX_KEYRING_BYTES:
+            raise KeyringError(f"keyring troppo grande: {path}")
+        if production:
+            from wadachi.uds_layout import UdsLayoutError, check_trusted_ancestors
+
+            try:
+                check_trusted_ancestors(Path(os.path.realpath(path)), 0)
+            except UdsLayoutError as exc:
+                raise KeyringError(f"antenati del keyring non fidati: {exc}") from exc
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_KEYRING_BYTES:
+                raise KeyringError(f"keyring troppo grande: {path}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def load_keyring_pair(
+    broker_path: str | Path,
+    sovereign_path: str | Path,
+    *,
+    production: bool = False,
+) -> tuple["Ed25519Keyring", "Ed25519Keyring"]:
+    """Carica entrambi i ring e li verifica come coppia, oppure solleva (W11-09).
+
+    Una chiave Broker non è mai accettata per messaggi Sovereign e viceversa
+    (§3.8): nessun `kid` e nessun materiale di chiave in comune. Chi chiama
+    pubblica la coppia solo dopo che questa funzione è tornata.
+    """
+    bk = Ed25519Keyring.from_file(broker_path, production=production)
+    sk = Ed25519Keyring.from_file(sovereign_path, production=production)
+    shared_kids = set(bk.kids) & set(sk.kids)
+    if shared_kids:
+        raise KeyringError(f"kid presenti in entrambi i keyring: {sorted(shared_kids)}")
+    if set(bk.raw_public_keys().values()) & set(sk.raw_public_keys().values()):
+        raise KeyringError("la stessa chiave pubblica compare nel keyring Broker e in quello Sovereign")
+    return bk, sk
 
 
 @dataclass(frozen=True)

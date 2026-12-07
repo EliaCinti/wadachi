@@ -1,0 +1,456 @@
+"""
+auth.py — Keyring JWKS Ed25519 e validazione normativa JWS/JWT (v1.0-frozen §3).
+
+Implementa:
+  - Caricamento fail-closed dei keyring JWKS (`broker.pub.jwks` e `sovereign.pub.jwks`),
+    solo chiavi OKP Ed25519, con `kid` multipli e ricarica su `SIGHUP`.
+  - Validazione in 10 passi (§3.2): solo `alg == "EdDSA"`, rifiuto di header
+    `jwk`/`jku`/`x5u`/`x5c`/`crit`, `kid` noto nel keyring corretto (mai Broker
+    al posto di Sovereign o viceversa), `typ`/`iss`/`aud`, skew 30 s, TTL max.
+  - Verifica lease operativi (`paios-lease+jwt`), revoche (`paios-revocation+jwt`),
+    heartbeat Sovereign (`paios-heartbeat+jwt`), emergency-stop (asimmetria
+    fail-safe: firma valida accettata anche se `expires_at` scaduto), resume
+    (stretto: `stop_id`, `nonce` monouso, TTL ≤ 120 s, `step_up`), admin token
+    (`paios-admin+jwt`, TTL ≤ 60 s, `jti` monouso, `req_digest`, `step_up`) e
+    `X-Owner-Attestation`.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from wadachi.acl import (
+    Grant,
+    OPERATIONAL_CAPABILITIES,
+    VALID_SENSITIVITIES,
+    extract_agent_id_from_sub,
+    validate_namespace,
+)
+from wadachi.uid import request_digest, sha256_hex
+
+CLOCK_SKEW_SECONDS = 30
+MAX_LEASE_TTL_SECONDS = 900
+MAX_RESUME_TTL_SECONDS = 120
+MAX_ADMIN_TTL_SECONDS = 60
+MAX_ATTESTATION_TTL_SECONDS = 60
+MAX_GRANTS_PER_LEASE = 16
+
+_FORBIDDEN_JWS_HEADERS = frozenset({"jwk", "jku", "x5u", "x5c", "crit"})
+
+
+class AuthError(Exception):
+    """Errore di autenticazione/validazione token con codice HTTP e code contratto."""
+
+    def __init__(self, code: str, message: str, status_code: int = 401):
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+class KeyringError(RuntimeError):
+    """Errore nel caricamento di un keyring JWKS (causa fail-closed EMERGENCY_STOP)."""
+
+
+class Ed25519Keyring:
+    """Keyring in sola lettura di chiavi pubbliche Ed25519 caricato da JWKS JSON."""
+
+    def __init__(self, keys: dict[str, Ed25519PublicKey], source: str = ""):
+        if not keys:
+            raise KeyringError(f"keyring vuoto: {source}")
+        self._keys = dict(keys)
+        self.source = source
+
+    @classmethod
+    def from_jwks_dict(cls, data: dict[str, Any], source: str = "<memory>") -> "Ed25519Keyring":
+        if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
+            raise KeyringError(f"JWKS non valido ({source}): manca lista 'keys'")
+        for raw_entry in data["keys"]:
+            if not isinstance(raw_entry, dict):
+                raise KeyringError(f"voce JWKS non valida ({source})")
+            if "d" in raw_entry:
+                raise KeyringError(f"chiave privata vietata nel keyring pubblico {source}")
+        try:
+            jwk_set = jwt.PyJWKSet.from_dict(data)
+        except Exception as exc:
+            raise KeyringError(f"JWKS non caricabile ({source}): {exc}") from exc
+        keys: dict[str, Ed25519PublicKey] = {}
+        for jwk_obj in jwk_set.keys:
+            raw = jwk_obj._jwk_data
+            if raw.get("kty") != "OKP" or raw.get("crv") != "Ed25519":
+                raise KeyringError(f"chiave non Ed25519 nel keyring {source}: {raw.get('kid')!r}")
+            if "d" in raw:
+                raise KeyringError(f"chiave privata vietata nel keyring pubblico {source}")
+            kid = jwk_obj.key_id
+            if not kid or not isinstance(kid, str):
+                raise KeyringError(f"chiave senza kid nel keyring {source}")
+            pub = jwk_obj.key
+            if not isinstance(pub, Ed25519PublicKey):
+                raise KeyringError(f"chiave {kid!r} non è Ed25519PublicKey")
+            keys[kid] = pub
+        return cls(keys, source=source)
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "Ed25519Keyring":
+        p = Path(path)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise KeyringError(f"impossibile leggere keyring {p}: {exc}") from exc
+        return cls.from_jwks_dict(data, source=str(p))
+
+    def get(self, kid: str) -> Ed25519PublicKey | None:
+        return self._keys.get(kid)
+
+    @property
+    def kids(self) -> list[str]:
+        return sorted(self._keys.keys())
+
+
+@dataclass(frozen=True)
+class LeaseClaims:
+    jti: str
+    sub: str
+    task_id: str
+    correlation_id: str
+    policy_version: str
+    epoch: int
+    grants: tuple[Grant, ...]
+    iat: int
+    nbf: int
+    exp: int
+
+
+@dataclass(frozen=True)
+class AdminClaims:
+    jti: str
+    sub: str
+    req_digest: str
+    amr: tuple[str, ...]
+    iat: int
+    exp: int
+
+
+def _decode_jws_strict(
+    token: str,
+    keyring: Ed25519Keyring,
+    *,
+    expected_typ: str,
+    expected_iss: str,
+    expected_aud: str,
+    now: float | None = None,
+    allow_expired: bool = False,
+    max_ttl: int | None = None,
+) -> dict[str, Any]:
+    """Passi 1–6 di §3.2: validazione crittografica e temporale stretta."""
+    if not token or not isinstance(token, str) or token.count(".") != 2:
+        raise AuthError("AUTH_INVALID", "JWS compatto mancante o malformato", 401)
+    try:
+        header = jwt.get_unverified_header(token)
+    except Exception as exc:
+        raise AuthError("AUTH_INVALID", f"header JWS non valido: {exc}", 401) from exc
+
+    # Passo 1: solo EdDSA esatto
+    if header.get("alg") != "EdDSA":
+        raise AuthError("AUTH_INVALID", "algoritmo JWS non consentito (richiesto EdDSA)", 401)
+
+    # Passo 2: rifiuta chiavi incorporate o header critici
+    if _FORBIDDEN_JWS_HEADERS.intersection(header.keys()):
+        raise AuthError("AUTH_INVALID", "header JWS vietato presente", 401)
+
+    # Passo 5 (typ su header)
+    if header.get("typ") != expected_typ:
+        raise AuthError("AUTH_INVALID", f"typ JWS errato (atteso {expected_typ})", 401)
+
+    # Passo 3: kid noto nel keyring corretto
+    kid = header.get("kid")
+    if not isinstance(kid, str) or not kid:
+        raise AuthError("AUTH_INVALID", "kid mancante", 401)
+    pub = keyring.get(kid)
+    if pub is None:
+        raise AuthError("AUTH_INVALID", "kid sconosciuto nel keyring", 401)
+
+    # Passo 4: verifica firma Ed25519 (controlliamo i tempi esplicitamente al passo 6)
+    try:
+        payload = jwt.decode(
+            token,
+            key=pub,
+            algorithms=["EdDSA"],
+            audience=expected_aud,
+            issuer=expected_iss,
+            options={
+                "verify_signature": True,
+                "verify_exp": False,
+                "verify_nbf": False,
+                "verify_iat": False,
+                "verify_iss": True,
+                "verify_aud": True,
+            },
+        )
+    except Exception as exc:
+        raise AuthError("AUTH_INVALID", f"verifica firma/claim fallita: {exc}", 401) from exc
+
+    if not isinstance(payload, dict):
+        raise AuthError("AUTH_INVALID", "payload JWS non oggetto JSON", 401)
+
+    # Passo 6: controlli temporali (esclusi solo per emergency-stop fail-safe)
+    if not allow_expired:
+        ts = time.time() if now is None else float(now)
+        iat = payload.get("iat")
+        exp = payload.get("exp")
+        nbf = payload.get("nbf", iat)
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (iat, exp, nbf)):
+            raise AuthError("AUTH_INVALID", "claim temporali iat/nbf/exp mancanti o non numerici", 401)
+        if iat > ts + CLOCK_SKEW_SECONDS:
+            raise AuthError("AUTH_INVALID", "iat nel futuro oltre clock skew", 401)
+        if ts < nbf - CLOCK_SKEW_SECONDS:
+            raise AuthError("AUTH_INVALID", "token non ancora valido (nbf)", 401)
+        if ts >= exp + CLOCK_SKEW_SECONDS:
+            raise AuthError("AUTH_INVALID", "token scaduto (exp)", 401)
+        if exp <= iat:
+            raise AuthError("AUTH_INVALID", "exp <= iat", 401)
+        if max_ttl is not None and (exp - iat) > max_ttl:
+            raise AuthError("AUTH_INVALID", f"TTL token supera il massimo ({max_ttl}s)", 401)
+
+    return payload
+
+
+def parse_and_validate_lease(
+    token: str,
+    broker_keyring: Ed25519Keyring,
+    *,
+    now: float | None = None,
+) -> LeaseClaims:
+    """Valida firma, header, tempi e struttura dei grant di un lease operativo (§3.1–3.2)."""
+    p = _decode_jws_strict(
+        token,
+        broker_keyring,
+        expected_typ="paios-lease+jwt",
+        expected_iss="paios-broker",
+        expected_aud="wadachi-v1",
+        now=now,
+        allow_expired=False,
+        max_ttl=MAX_LEASE_TTL_SECONDS,
+    )
+
+    for req in ("jti", "sub", "task_id", "correlation_id", "policy_version"):
+        val = p.get(req)
+        if not isinstance(val, str) or not val.strip():
+            raise AuthError("AUTH_INVALID", f"claim obbligatorio mancante: {req}", 401)
+
+    epoch = p.get("epoch")
+    if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
+        raise AuthError("AUTH_INVALID", "claim epoch mancante o invalido", 401)
+
+    raw_grants = p.get("grants")
+    if not isinstance(raw_grants, list) or not raw_grants or len(raw_grants) > MAX_GRANTS_PER_LEASE:
+        raise AuthError("AUTH_INVALID", "grants mancanti o oltre il limite (1..16)", 401)
+
+    sub = p["sub"]
+    agent_id = extract_agent_id_from_sub(sub)
+    parsed_grants: list[Grant] = []
+    seen_ns: set[str] = set()
+    for rg in raw_grants:
+        if not isinstance(rg, dict):
+            raise AuthError("AUTH_INVALID", "grant non oggetto", 401)
+        try:
+            ns = validate_namespace(rg.get("namespace", ""))
+        except ValueError as exc:
+            raise AuthError("AUTH_INVALID", str(exc), 401) from exc
+        if ns in seen_ns:
+            raise AuthError("AUTH_INVALID", f"namespace duplicato nei grants: {ns}", 401)
+        seen_ns.add(ns)
+
+        caps = rg.get("capabilities")
+        if not isinstance(caps, list) or not caps or not all(isinstance(c, str) for c in caps):
+            raise AuthError("AUTH_INVALID", "capabilities grant non valide", 401)
+        cap_set = frozenset(caps)
+        # §4.3: 'admin' in un lease Broker invalida l'INTERO lease (401)
+        if "admin" in cap_set or not cap_set.issubset(OPERATIONAL_CAPABILITIES):
+            raise AuthError("AUTH_INVALID", "capability non consentita in un lease operativo", 401)
+
+        # §3.1: grant su agent/<id> con write valido solo se <id> coincide con sub
+        if ns.startswith("agent/") and "write" in cap_set:
+            ns_agent = ns.split("/", 1)[1]
+            if not agent_id or ns_agent != agent_id:
+                raise AuthError("AUTH_INVALID", "write su agent/<altro> vietato nel lease", 401)
+
+        max_sens = rg.get("max_sensitivity")
+        if max_sens not in VALID_SENSITIVITIES or max_sens == "excluded":
+            raise AuthError("AUTH_INVALID", "max_sensitivity non valida nel lease", 401)
+
+        parsed_grants.append(Grant(namespace=ns, capabilities=cap_set, max_sensitivity=max_sens))
+
+    iat = int(p["iat"])
+    nbf = int(p.get("nbf", iat))
+    exp = int(p["exp"])
+    return LeaseClaims(
+        jti=p["jti"],
+        sub=sub,
+        task_id=p["task_id"],
+        correlation_id=p["correlation_id"],
+        policy_version=p["policy_version"],
+        epoch=epoch,
+        grants=tuple(parsed_grants),
+        iat=iat,
+        nbf=nbf,
+        exp=exp,
+    )
+
+
+def verify_revocation_jws(
+    token: str,
+    keyring: Ed25519Keyring,
+    *,
+    plane: str,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Valida JWS di revoca (`paios-revocation+jwt`) su piano operativo o admin (§3.3)."""
+    if plane == "op":
+        iss, aud = "paios-broker", "wadachi-v1"
+    else:
+        iss, aud = "paios-sovereign", "wadachi-admin"
+    return _decode_jws_strict(
+        token,
+        keyring,
+        expected_typ="paios-revocation+jwt",
+        expected_iss=iss,
+        expected_aud=aud,
+        now=now,
+        allow_expired=False,
+        max_ttl=300,
+    )
+
+
+def verify_heartbeat_jws(
+    token: str,
+    sovereign_keyring: Ed25519Keyring,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    return _decode_jws_strict(
+        token,
+        sovereign_keyring,
+        expected_typ="paios-heartbeat+jwt",
+        expected_iss="paios-sovereign",
+        expected_aud="wadachi-admin",
+        now=now,
+        allow_expired=False,
+        max_ttl=120,
+    )
+
+
+def verify_emergency_stop_jws(
+    token: str,
+    sovereign_keyring: Ed25519Keyring,
+) -> dict[str, Any]:
+    """§3.6.5 Asimmetria fail-safe: accetta firma Sovereign valida anche se scaduto."""
+    return _decode_jws_strict(
+        token,
+        sovereign_keyring,
+        expected_typ="paios-emergency-stop+jwt",
+        expected_iss="paios-sovereign",
+        expected_aud="wadachi-admin",
+        allow_expired=True,
+    )
+
+
+def verify_resume_jws(
+    token: str,
+    sovereign_keyring: Ed25519Keyring,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """§3.6 Resume stretto: TTL ≤ 120 s, `stop_id`, `nonce`, `amr` con `step_up`."""
+    p = _decode_jws_strict(
+        token,
+        sovereign_keyring,
+        expected_typ="paios-resume+jwt",
+        expected_iss="paios-sovereign",
+        expected_aud="wadachi-admin",
+        now=now,
+        allow_expired=False,
+        max_ttl=MAX_RESUME_TTL_SECONDS,
+    )
+    amr = p.get("amr")
+    if not isinstance(amr, list) or "step_up" not in amr:
+        raise AuthError("AUTH_INVALID", "resume richiede step_up in amr", 403)
+    for req in ("stop_id", "nonce", "approved_by"):
+        if not isinstance(p.get(req), str) or not p[req].strip():
+            raise AuthError("AUTH_INVALID", f"claim resume mancante: {req}", 400)
+    return p
+
+
+def verify_admin_jws(
+    token: str,
+    sovereign_keyring: Ed25519Keyring,
+    *,
+    method: str,
+    path: str,
+    body: bytes,
+    require_step_up: bool = False,
+    now: float | None = None,
+) -> AdminClaims:
+    """§3.7 Admin token monouso legato al digest della richiesta."""
+    p = _decode_jws_strict(
+        token,
+        sovereign_keyring,
+        expected_typ="paios-admin+jwt",
+        expected_iss="paios-sovereign",
+        expected_aud="wadachi-admin",
+        now=now,
+        allow_expired=False,
+        max_ttl=MAX_ADMIN_TTL_SECONDS,
+    )
+    jti = p.get("jti")
+    sub = p.get("sub")
+    req_dig = p.get("req_digest")
+    if not all(isinstance(v, str) and v.strip() for v in (jti, sub, req_dig)):
+        raise AuthError("AUTH_INVALID", "claim admin obbligatori mancanti (jti/sub/req_digest)", 401)
+    expected_dig = request_digest(method, path, body)
+    if req_dig != expected_dig:
+        raise AuthError("AUTH_INVALID", "req_digest non corrisponde alla richiesta", 403)
+    raw_amr = p.get("amr") or []
+    if not isinstance(raw_amr, list) or not all(isinstance(x, str) for x in raw_amr):
+        raise AuthError("AUTH_INVALID", "amr non valido", 401)
+    amr = tuple(raw_amr)
+    if require_step_up and "step_up" not in amr:
+        raise AuthError("ACL_DENIED", "operazione admin richiede step_up", 403)
+    return AdminClaims(
+        jti=jti,
+        sub=sub,
+        req_digest=req_dig,
+        amr=amr,
+        iat=int(p["iat"]),
+        exp=int(p["exp"]),
+    )
+
+
+def verify_owner_attestation(
+    token: str,
+    broker_keyring: Ed25519Keyring,
+    *,
+    body: bytes,
+    now: float | None = None,
+) -> bool:
+    """§4.3 Attestazione Broker `X-Owner-Attestation` per `origin='declared'`."""
+    p = _decode_jws_strict(
+        token,
+        broker_keyring,
+        expected_typ="paios-owner-attestation+jwt",
+        expected_iss="paios-broker",
+        expected_aud="wadachi-v1",
+        now=now,
+        allow_expired=False,
+        max_ttl=MAX_ATTESTATION_TTL_SECONDS,
+    )
+    expected = sha256_hex(body)
+    if p.get("payload_digest") != expected:
+        raise AuthError("ACL_DENIED", "payload_digest di X-Owner-Attestation non corrisponde", 403)
+    return True

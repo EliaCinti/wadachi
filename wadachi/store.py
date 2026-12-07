@@ -206,12 +206,16 @@ class MemoryStore:
         # the vault, which is a worse outcome than a clean failure. (Eight
         # concurrent processes used to leave 40 files against 37 rows.)
         rel_path = filepath.relative_to(self.brain_dir).as_posix()
+        from wadachi.uid import uuid7
+        uid = uuid7()
+        ns = "shared/global" if project == "global" else f"project/{_slugify(project) or 'legacy'}"
         try:
             with self._write() as conn:
                 cursor = conn.execute(
-                    """INSERT INTO memories (title, slug, project, tags, category, filepath, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (title, slug, project, json.dumps(tags), category, rel_path, now, now),
+                    """INSERT INTO memories (title, slug, project, tags, category, filepath,
+                                             created_at, updated_at, uid, namespace)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (title, slug, project, json.dumps(tags), category, rel_path, now, now, uid, ns),
                 )
                 memory_id = cursor.lastrowid
         except BaseException:
@@ -318,7 +322,8 @@ class MemoryStore:
                         (memory_id, filepath.read_text(encoding="utf-8"), now),
                     )
                 from wadachi.mdio import render_memory_file
-                filepath.write_text(
+                _atomic_write_text(
+                    filepath,
                     render_memory_file(
                         {"title": row["title"], "project": row["project"],
                          "tags": tags or json.loads(row["tags"]),
@@ -326,7 +331,6 @@ class MemoryStore:
                          "created": row["created_at"], "updated": now},
                         content,
                     ),
-                    encoding="utf-8",
                 )
 
             updates = ["updated_at = ?"]

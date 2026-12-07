@@ -5,6 +5,42 @@ Format: [Keep a Changelog](https://keepachangelog.com) · versioning: [SemVer](h
 
 ## [Unreleased]
 
+### Added — Server Mode ASGI opt-in, identità Ed25519, ACL e tombstone (`W-P1.1`, contratto `v1.0-frozen`)
+
+- **Extra opzionale `wadachi[server]`** (`PyJWT`, `cryptography`, `starlette`,
+  `uvicorn`, `httpx`): nessuna nuova dipendenza obbligatoria in modalità
+  Standalone (`W24` intatta: `wadachi` senza argomenti resta il server MCP stdio
+  locale su `BRAIN_DIR`).
+- **Migrazione additiva schema v4 (`0004_server_mode_v1.py`):** aggiunge
+  `uid` (UUIDv7), `namespace`, `kind`, `origin`, `source_trust`, `sensitivity`,
+  `status`, `revision`, `quarantine`, `valid_from`/`valid_to`/`retention_until`,
+  `owner`, `content_hash` su `memories` (con backfill deterministico), tabella
+  1-a-1 `desk_meta` (schema `desks` v3 invariato), `system_state`,
+  `revoked_leases`, `used_nonces`, `idempotency_records`, `tombstones`,
+  `audit_events`, `feedback`, `write_journal` e indice FTS5 `memories_fts`.
+- **Due piani ASGI separati (`wadachi serve`):** socket operativo e socket
+  amministrativo in directory UDS dedicate (`0750`, fail-closed) con verifica
+  obbligatoria `getpeereid()` / `SO_PEERCRED` all'`accept()` (`PEER_REJECTED`
+  in audit prima del parsing HTTP) e reload keyring JWKS su `SIGHUP` (errore →
+  `EMERGENCY_STOP`). `--dev-tcp` consentito solo con `.synthetic-brain` e mai
+  con `WADACHI_ENV=production`. `wadachi/web.py` mai avviato in Server Mode.
+- **Auth JWS/Ed25519 in 10 passi (`wadachi/auth.py`):** keyring separati
+  Broker/Sovereign (`JWKS` OKP Ed25519), revoche in tempo reale su 4 forme
+  restrittive + `min_valid_epoch` monotono + doppio controllo pre-ritorno/per-chunk
+  (`W03`, `W25`), heartbeat Sovereign con timeout 15 s (`DEGRADED`/`FROZEN`),
+  kill-switch persistente `EMERGENCY_STOP`/`resume` (`W18`, `A52`) e admin token
+  monouso legato a `req_digest` + `step_up`.
+- **ACL, Anti-Oracle, Context Compiler e Difese Poisoning (`wadachi/acl.py`, `wadachi/server_store.py`):**
+  grammatica namespace `default DENY`, sensibilità high-water mark,
+  `X-Owner-Attestation` per `origin=declared`, `404` anti-oracle, idempotenza
+  isolata per `(sub, task_id, method, path)`, OCC `expected_revision` (`W06`),
+  ricerca ibrida pre-filtrata senza score grezzi, grafo e cache segregati per
+  scope (`W23`), quarantena anti-poisoning + escaping delimitatori + secret
+  detector (`W04`, `W29`), `audit_events` transazionale a catena SHA-256 (`W15`),
+  tombstone minimi senza hash del contenuto + registro esterno `WADACHI_TOMBSTONE_LOG`
+  (`W08`, `W09`, `W30`), crash recovery `write_journal` (`W22`) e adapter MCP
+  stdio sottile `wadachi --remote` senza token locale (§2.2).
+
 ### Fixed — `desks/` inclusa in export/restore/backup e redazione log (`W15`, `W16`)
 
 - **`wadachi export` / `restore` / `backup-brain.sh`:** inclusa la cartella

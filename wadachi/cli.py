@@ -215,6 +215,12 @@ def main() -> int:
                     "Senza argomenti avvia il server MCP su stdio.",
     )
     parser.add_argument("--version", action="version", version=f"wadachi {__version__}")
+    parser.add_argument(
+        "--remote",
+        help="modalità adapter MCP stdio sottile verso il socket per-task del Broker "
+             "(es. unix:///var/run/paios/tasks/<task_id>/memory.sock); "
+             "nessun accesso diretto a brain.db",
+    )
     sub = parser.add_subparsers(dest="command")
 
     p_init = sub.add_parser("init", help="setup guidato: brain dir, DB, config MCP")
@@ -259,7 +265,79 @@ def main() -> int:
     p_res.add_argument("--force", action="store_true",
                        help="con --to: sovrascrivi una destinazione non vuota")
 
+    p_srv = sub.add_parser("serve", help="Server Mode opt-in (dual UDS op/admin + auth Ed25519 + ACL)")
+    p_srv.add_argument("--brain-dir", help="directory del brain (default: $BRAIN_DIR)")
+    p_srv.add_argument("--op-socket", default=os.environ.get("WADACHI_OP_SOCKET"),
+                       help="Unix socket operativo (default: $WADACHI_OP_SOCKET)")
+    p_srv.add_argument("--admin-socket", default=os.environ.get("WADACHI_ADMIN_SOCKET"),
+                       help="Unix socket amministrativo (default: $WADACHI_ADMIN_SOCKET)")
+    p_srv.add_argument("--broker-keyring", default=os.environ.get("WADACHI_BROKER_KEYRING"),
+                       help="file JWKS chiavi pubbliche Broker (Ed25519)")
+    p_srv.add_argument("--sovereign-keyring", default=os.environ.get("WADACHI_SOVEREIGN_KEYRING"),
+                       help="file JWKS chiavi pubbliche Sovereign (Ed25519)")
+    p_srv.add_argument(
+        "--op-uid",
+        type=int,
+        default=(int(os.environ["WADACHI_OP_UID"]) if os.environ.get("WADACHI_OP_UID") else None),
+        help="UID ammesso su op socket (default: $WADACHI_OP_UID)",
+    )
+    p_srv.add_argument(
+        "--admin-uid",
+        type=int,
+        default=(int(os.environ["WADACHI_ADMIN_UID"]) if os.environ.get("WADACHI_ADMIN_UID") else None),
+        help="UID ammesso su admin socket (default: $WADACHI_ADMIN_UID)",
+    )
+    p_srv.add_argument("--dev-tcp", default=None, help="solo dev sintetico: 127.0.0.1:<op_port>")
+    p_srv.add_argument("--dev-admin-tcp", default=None, help="solo dev sintetico: 127.0.0.1:<admin_port>")
+
     args = parser.parse_args()
+
+    if args.remote:
+        from wadachi.remote_adapter import run_stdio_adapter
+        return run_stdio_adapter(args.remote)
+
+    if args.command == "serve":
+        import asyncio
+        from wadachi.auth import Ed25519Keyring
+        from wadachi.http_server import ServerContext, run_dual_server
+        from wadachi.server_store import ServerStore
+
+        brain = args.brain_dir or os.environ.get("BRAIN_DIR") or _default_brain_dir()
+        if not args.broker_keyring or not args.sovereign_keyring:
+            print("  ✗ --broker-keyring e --sovereign-keyring sono obbligatori in Server Mode", file=sys.stderr)
+            return 1
+        is_prod = os.environ.get("WADACHI_ENV", "").strip().lower() == "production"
+        strict = True if is_prod else (os.environ.get("WADACHI_STRICT_BROKER", "1") != "0")
+        if is_prod and (args.op_uid is None or args.admin_uid is None):
+            print("  ✗ in produzione --op-uid e --admin-uid sono obbligatori (fail-closed §2.1)", file=sys.stderr)
+            return 1
+        sstore = ServerStore(brain, strict_broker=strict)
+        try:
+            bk = Ed25519Keyring.from_file(args.broker_keyring)
+            sk = Ed25519Keyring.from_file(args.sovereign_keyring)
+        except Exception as exc:
+            sstore.force_emergency_stop_on_keyring_error()
+            print(f"  ✗ errore keyring (fail-closed EMERGENCY_STOP): {exc}", file=sys.stderr)
+            return 1
+        ctx = ServerContext(
+            sstore,
+            broker_keyring=bk,
+            sovereign_keyring=sk,
+            broker_keyring_path=Path(args.broker_keyring),
+            sovereign_keyring_path=Path(args.sovereign_keyring),
+            allowed_op_uid=args.op_uid,
+            allowed_admin_uid=args.admin_uid,
+        )
+        asyncio.run(
+            run_dual_server(
+                ctx,
+                op_socket=args.op_socket,
+                admin_socket=args.admin_socket,
+                dev_tcp=args.dev_tcp,
+                dev_admin_tcp=args.dev_admin_tcp,
+            )
+        )
+        return 0
 
     if args.command == "init":
         return cmd_init(args)

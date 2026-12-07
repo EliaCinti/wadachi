@@ -1,0 +1,1144 @@
+"""
+http_server.py — Server Mode ASGI a due piani separati (`wadachi serve`, v1.0-frozen).
+
+Due app Starlette completamente distinte sullo stesso core `ServerStore`:
+  1. Piano Operativo (`create_op_app`):
+     - `GET /v1/health` (minimale, senza versione né dati personali)
+     - `/v1/memories*`, `/v1/search`, `/v1/context`, `/v1/handoffs`, `/v1/feedback`
+     - `POST /v1/internal/revocations` (solo forme restrittive, firmato Broker)
+     - `POST /mcp` (Streamable HTTP allowlist §4.5 con rivalidazione per richiesta e per chunk)
+  2. Piano Amministrativo (`create_admin_app`):
+     - `GET /v1/health` (con `version` e `schema_version`)
+     - `POST /v1/internal/heartbeat`, `revocations`, `emergency-stop`, `resume`
+     - `GET /v1/admin/audit`, `POST /v1/admin/exports`, `POST /v1/admin/promote`,
+       `/v1/admin/tombstones`, `GET /v1/admin/inspect/{uid}`
+
+Sicurezza trasporti (§2):
+  - Directory dedicate UDS verificate fail-closed (`0750`, owner atteso).
+  - Verifica obbligatoria UID del peer via `getpeereid()` / `SO_PEERCRED` (mai PID).
+  - `--dev-tcp` ammesso solo con `.synthetic-brain` e mai con `WADACHI_ENV=production`.
+  - Limiti anti-DoS (§5.4): payload ≤ 64 KB, max 4 req/sub, max 16 req totali, timeout 10 s.
+  - `wadachi/web.py` NON viene mai avviato in Server Mode (§8).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import ctypes.util
+import json
+import os
+import signal
+import socket
+import stat
+import struct
+import sys
+import threading
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, StreamingResponse
+from starlette.routing import Route
+
+from wadachi import __version__
+from wadachi.auth import (
+    AdminClaims,
+    AuthError,
+    Ed25519Keyring,
+    KeyringError,
+    LeaseClaims,
+    parse_and_validate_lease,
+    verify_admin_jws,
+    verify_emergency_stop_jws,
+    verify_heartbeat_jws,
+    verify_owner_attestation,
+    verify_resume_jws,
+    verify_revocation_jws,
+)
+from wadachi.server_store import ApiError, ServerStore
+from wadachi.uid import canonical_body_sha256, uuid7
+
+MAX_PAYLOAD_BYTES = 64 * 1024
+MAX_CONCURRENT_TOTAL = 16
+MAX_CONCURRENT_PER_SUB = 4
+OP_TIMEOUT_SECONDS = 10.0
+
+# Allowlist stretta dei tool MCP esposti sul piano operativo (§4.5)
+MCP_OP_ALLOWLIST = frozenset({
+    "store_memory",
+    "recall",
+    "get_memory",
+    "update_memory",
+    "delete_memory",
+    "get_context",
+    "related_memories",
+    "brain_status",
+    "desk",
+    "desk_read",
+    "desk_log",
+    "manual",
+})
+
+
+# ── Peer UID & UDS Security Checks (§2.1, §2.3) ──────────────
+
+def get_peer_uid(sock: socket.socket) -> int:
+    """Legge l'UID effettivo del peer connesso su Unix Domain Socket (mai PID)."""
+    if sys.platform == "darwin" or "bsd" in sys.platform:
+        libc_name = ctypes.util.find_library("c")
+        libc = ctypes.CDLL(libc_name or "libc.dylib", use_errno=True)
+        euid = ctypes.c_uint32(0)
+        egid = ctypes.c_uint32(0)
+        rc = libc.getpeereid(sock.fileno(), ctypes.byref(euid), ctypes.byref(egid))
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return int(euid.value)
+    # Linux: SO_PEERCRED -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+    so_peercred = getattr(socket, "SO_PEERCRED", 17)
+    raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+    _pid, uid, _gid = struct.unpack("3i", raw)
+    return int(uid)
+
+
+def verify_uds_directory(
+    sock_path: str | Path,
+    *,
+    expected_owner_uid: int | None = None,
+    expected_mode: int = 0o750,
+) -> None:
+    """§2.1.2: fail-closed se la directory UDS non esiste o ha owner/permessi inattesi."""
+    sp = Path(sock_path)
+    parent = sp.parent
+    if not parent.is_dir():
+        raise PermissionError(f"directory UDS mancante: {parent}")
+    st = os.lstat(parent)
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"directory UDS non può essere un symlink: {parent}")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != expected_mode:
+        raise PermissionError(
+            f"permessi directory UDS non sicuri ({oct(mode)} != {oct(expected_mode)}): {parent}"
+        )
+    if expected_owner_uid is not None and st.st_uid != expected_owner_uid:
+        raise PermissionError(
+            f"owner directory UDS inatteso ({st.st_uid} != {expected_owner_uid}): {parent}"
+        )
+    if sp.exists():
+        sst = os.lstat(sp)
+        if not stat.S_ISSOCK(sst.st_mode):
+            raise PermissionError(f"percorso socket occupato da file non-socket: {sp}")
+        if expected_owner_uid is not None and sst.st_uid != expected_owner_uid:
+            raise PermissionError(f"owner socket esistente inatteso: {sp}")
+
+
+def validate_dev_tcp_allowed(brain_dir: str | Path) -> None:
+    """§2.3: `--dev-tcp` vietato in produzione o senza marker `.synthetic-brain`."""
+    if os.environ.get("WADACHI_ENV", "").strip().lower() == "production":
+        raise PermissionError("--dev-tcp vietato con WADACHI_ENV=production")
+    marker = Path(brain_dir) / ".synthetic-brain"
+    if not marker.is_file():
+        raise PermissionError(
+            f"--dev-tcp consentito solo su brain sintetici (manca {marker})"
+        )
+
+
+def check_peer_uid_policy(
+    actual_uid: int | None,
+    expected_uid: int | None,
+    *,
+    plane: str,
+    server_store: ServerStore,
+) -> None:
+    """Verifica UID del peer; mismatch → audit PEER_REJECTED + PermissionError (§2.1)."""
+    if expected_uid is None:
+        return
+    if actual_uid != expected_uid:
+        server_store.record_audit(
+            actor=f"uid:{actual_uid}",
+            peer_uid_role="rejected",
+            operation="PEER_REJECTED",
+            object_uid=plane,
+            result="deny",
+            status_code=403,
+        )
+        raise PermissionError(f"peer UID {actual_uid} rifiutato sul piano {plane}")
+
+
+# ── Concurrency Limiter (§5.4) ────────────────────────────────
+
+class ConcurrencyLimiter:
+    """Max 4 richieste concorrenti per `sub` e 16 totali sul piano operativo."""
+
+    def __init__(self, max_total: int = MAX_CONCURRENT_TOTAL, max_per_sub: int = MAX_CONCURRENT_PER_SUB):
+        self.max_total = max_total
+        self.max_per_sub = max_per_sub
+        self._lock = threading.Lock()
+        self._total = 0
+        self._per_sub: dict[str, int] = {}
+
+    def acquire(self, sub: str) -> bool:
+        with self._lock:
+            if self._total >= self.max_total:
+                return False
+            cur = self._per_sub.get(sub, 0)
+            if cur >= self.max_per_sub:
+                return False
+            self._total += 1
+            self._per_sub[sub] = cur + 1
+            return True
+
+    def release(self, sub: str) -> None:
+        with self._lock:
+            self._total = max(0, self._total - 1)
+            cur = self._per_sub.get(sub, 0)
+            if cur <= 1:
+                self._per_sub.pop(sub, None)
+            else:
+                self._per_sub[sub] = cur - 1
+
+
+# ── ServerContext ─────────────────────────────────────────────
+
+class ServerContext:
+    def __init__(
+        self,
+        server_store: ServerStore,
+        *,
+        broker_keyring: Ed25519Keyring,
+        sovereign_keyring: Ed25519Keyring,
+        broker_keyring_path: Path | None = None,
+        sovereign_keyring_path: Path | None = None,
+        allowed_op_uid: int | None = None,
+        allowed_admin_uid: int | None = None,
+        max_concurrent_total: int = MAX_CONCURRENT_TOTAL,
+        max_concurrent_per_sub: int = MAX_CONCURRENT_PER_SUB,
+        pre_response_hook: Callable[[LeaseClaims], None] | None = None,
+    ):
+        self.store = server_store
+        self.broker_keyring = broker_keyring
+        self.sovereign_keyring = sovereign_keyring
+        self.broker_keyring_path = broker_keyring_path
+        self.sovereign_keyring_path = sovereign_keyring_path
+        self.allowed_op_uid = allowed_op_uid
+        self.allowed_admin_uid = allowed_admin_uid
+        self.limiter = ConcurrencyLimiter(max_concurrent_total, max_concurrent_per_sub)
+        # Hook deterministico per testare revoche in-flight (W03) prima della serializzazione
+        self.pre_response_hook = pre_response_hook
+
+    def reload_keyrings(self) -> None:
+        """§3.8: ricarica keyring su SIGHUP; errore → EMERGENCY_STOP (fail-closed)."""
+        try:
+            if self.broker_keyring_path:
+                self.broker_keyring = Ed25519Keyring.from_file(self.broker_keyring_path)
+            if self.sovereign_keyring_path:
+                self.sovereign_keyring = Ed25519Keyring.from_file(self.sovereign_keyring_path)
+        except KeyringError:
+            self.store.force_emergency_stop_on_keyring_error()
+            raise
+
+
+# ── Helper HTTP comuni ────────────────────────────────────────
+
+def _extract_bearer(request: Request) -> str:
+    auth = request.headers.get("authorization") or ""
+    parts = auth.split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise AuthError("AUTH_INVALID", "header Authorization Bearer mancante", 401)
+    return parts[1].strip()
+
+
+def _req_id(request: Request) -> str:
+    return request.headers.get("x-request-id") or f"req_{uuid7()}"
+
+
+async def _read_bounded_body(request: Request, max_bytes: int = MAX_PAYLOAD_BYTES) -> bytes:
+    body = await request.body()
+    if len(body) > max_bytes:
+        raise ApiError(429, "QUOTA_EXCEEDED", f"payload supera il limite di {max_bytes} byte")
+    return body
+
+
+def _parse_json_body(body: bytes) -> dict[str, Any]:
+    if not body or not body.strip():
+        return {}
+    try:
+        obj = json.loads(body.decode("utf-8"))
+    except Exception as exc:
+        raise ApiError(400, "INVALID_PAYLOAD", f"JSON non valido: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise ApiError(400, "INVALID_PAYLOAD", "il body deve essere un oggetto JSON")
+    return obj
+
+
+def _error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    request_id: str,
+    extra: dict[str, Any] | None = None,
+) -> JSONResponse:
+    body: dict[str, Any] = {
+        "request_id": request_id,
+        "error": {"code": code, "message": message},
+    }
+    if extra:
+        body["error"].update(extra)
+    headers = {"X-Request-Id": request_id}
+    if status_code == 429:
+        headers["Retry-After"] = "1"
+    return JSONResponse(body, status_code=status_code, headers=headers)
+
+
+def _check_peer_from_scope(request: Request, ctx: ServerContext, plane: str) -> None:
+    expected = ctx.allowed_op_uid if plane == "op" else ctx.allowed_admin_uid
+    if expected is None:
+        return
+    # In produzione/UDS il trasporto/middleware inietta `peer_uid` nello scope
+    actual = request.scope.get("peer_uid")
+    check_peer_uid_policy(actual, expected, plane=plane, server_store=ctx.store)
+
+
+def _authenticate_lease(
+    request: Request,
+    ctx: ServerContext,
+    *,
+    is_write: bool,
+) -> LeaseClaims:
+    token = _extract_bearer(request)
+    lease = parse_and_validate_lease(token, ctx.broker_keyring)
+    # Passo 10 (§3.2): X-Policy-Version, se presente, DEVE coincidere con claim policy_version
+    hdr_pol = request.headers.get("x-policy-version")
+    if hdr_pol is not None and hdr_pol != lease.policy_version:
+        raise ApiError(400, "INVALID_PAYLOAD", "X-Policy-Version non coincide con il token")
+    # Passi 7–9 (§3.2): stato di sistema, epoch, revoche
+    ctx.store.check_operational_access(lease, is_write=is_write)
+    return lease
+
+
+def _recheck_before_return(ctx: ServerContext, lease: LeaseClaims, *, is_write: bool) -> None:
+    """§3.4: doppio controllo pre-ritorno dopo ricerca/grafo/compilazione (`W03`)."""
+    if ctx.pre_response_hook is not None:
+        ctx.pre_response_hook(lease)
+    ctx.store.check_operational_access(lease, is_write=is_write)
+
+
+# ── App Operativa (`wadachi-op.sock`) ─────────────────────────
+
+def create_op_app(ctx: ServerContext) -> Starlette:
+    async def health(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            _check_peer_from_scope(request, ctx, "op")
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        # §5.4: piano operativo espone SOLO status (no version/schema_version/dati personali)
+        return JSONResponse(
+            {"status": ctx.store.health_status_string()},
+            headers={"X-Request-Id": rid},
+        )
+
+    async def handle_op(request: Request, *, is_write: bool, fn: Callable[..., Any]) -> JSONResponse:
+        rid = _req_id(request)
+        lease: LeaseClaims | None = None
+        acquired = False
+        try:
+            _check_peer_from_scope(request, ctx, "op")
+            lease = _authenticate_lease(request, ctx, is_write=is_write)
+            if not ctx.limiter.acquire(lease.sub):
+                return _error_response(429, "RATE_LIMITED", "limite richieste concorrenti superato", rid)
+            acquired = True
+            body = await _read_bounded_body(request)
+            status_code, payload = await asyncio.wait_for(
+                asyncio.to_thread(fn, request, lease, body, rid),
+                timeout=OP_TIMEOUT_SECONDS,
+            )
+            # Doppio controllo pre-ritorno (§3.4, W03)
+            _recheck_before_return(ctx, lease, is_write=is_write)
+            return JSONResponse(
+                payload,
+                status_code=status_code,
+                headers={
+                    "X-Request-Id": rid,
+                    "X-Correlation-Id": lease.correlation_id,
+                    "X-Policy-Version": lease.policy_version,
+                },
+            )
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            ctx.store.record_audit(
+                actor=lease.sub if lease else "anonymous",
+                peer_uid_role="paios-broker",
+                lease_id=lease.jti if lease else "",
+                operation=f"{request.method} {request.url.path}",
+                result="deny",
+                status_code=exc.status_code,
+                correlation_id=lease.correlation_id if lease else "",
+                request_id=rid,
+            )
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid, extra=exc.extra)
+        except asyncio.TimeoutError:
+            return _error_response(503, "DEGRADED", "timeout operativo superato", rid)
+        finally:
+            if acquired and lease is not None:
+                ctx.limiter.release(lease.sub)
+
+    async def post_memories(request: Request) -> JSONResponse:
+        def _run(req: Request, lease: LeaseClaims, body: bytes, rid: str):
+            ikey = (req.headers.get("idempotency-key") or "").strip()
+            if not ikey:
+                raise ApiError(400, "INVALID_PAYLOAD", "header Idempotency-Key obbligatorio")
+            data = _parse_json_body(body)
+            att_hdr = req.headers.get("x-owner-attestation")
+            owner_attested = False
+            if att_hdr:
+                owner_attested = verify_owner_attestation(att_hdr, ctx.broker_keyring, body=body)
+            return ctx.store.create_memory(
+                lease,
+                payload=data,
+                idempotency_key=ikey,
+                body_digest=canonical_body_sha256(body),
+                owner_attested=owner_attested,
+                peer_uid_role="paios-broker",
+                request_id=rid,
+            )
+
+        return await handle_op(request, is_write=True, fn=_run)
+
+    async def get_memory(request: Request) -> JSONResponse:
+        uid = request.path_params["uid"]
+
+        def _run(_req: Request, lease: LeaseClaims, _body: bytes, rid: str):
+            return 200, ctx.store.get_memory(lease, uid=uid, peer_uid_role="paios-broker", request_id=rid)
+
+        return await handle_op(request, is_write=False, fn=_run)
+
+    async def patch_memory(request: Request) -> JSONResponse:
+        uid = request.path_params["uid"]
+
+        def _run(_req: Request, lease: LeaseClaims, body: bytes, rid: str):
+            data = _parse_json_body(body)
+            return 200, ctx.store.patch_memory(
+                lease, uid=uid, payload=data, peer_uid_role="paios-broker", request_id=rid
+            )
+
+        return await handle_op(request, is_write=True, fn=_run)
+
+    async def delete_memory(request: Request) -> JSONResponse:
+        uid = request.path_params["uid"]
+
+        def _run(_req: Request, lease: LeaseClaims, _body: bytes, rid: str):
+            return 200, ctx.store.delete_memory(
+                lease, uid=uid, actor=lease.sub, peer_uid_role="paios-broker", request_id=rid
+            )
+
+        return await handle_op(request, is_write=True, fn=_run)
+
+    async def post_search(request: Request) -> JSONResponse:
+        def _run(_req: Request, lease: LeaseClaims, body: bytes, rid: str):
+            data = _parse_json_body(body)
+            return 200, ctx.store.search(
+                lease,
+                query=data.get("query", ""),
+                allowed_namespaces=data.get("namespaces") or data.get("allowed_namespaces"),
+                kinds=data.get("kinds"),
+                statuses=data.get("status") if isinstance(data.get("status"), list) else ([data["status"]] if data.get("status") else None),
+                valid_at=data.get("valid_at"),
+                limit=int(data.get("limit", 10)),
+                cursor=int(data.get("cursor", 0)),
+                peer_uid_role="paios-broker",
+                request_id=rid,
+            )
+
+        return await handle_op(request, is_write=False, fn=_run)
+
+    async def post_context(request: Request) -> JSONResponse:
+        def _run(_req: Request, lease: LeaseClaims, body: bytes, rid: str):
+            data = _parse_json_body(body)
+            return 200, ctx.store.compile_context(
+                lease, payload=data, peer_uid_role="paios-broker", request_id=rid
+            )
+
+        return await handle_op(request, is_write=False, fn=_run)
+
+    async def post_handoffs(request: Request) -> JSONResponse:
+        def _run(req: Request, lease: LeaseClaims, body: bytes, rid: str):
+            ikey = (req.headers.get("idempotency-key") or "").strip()
+            if not ikey:
+                raise ApiError(400, "INVALID_PAYLOAD", "header Idempotency-Key obbligatorio")
+            data = _parse_json_body(body)
+            return ctx.store.upsert_handoff(
+                lease,
+                payload=data,
+                idempotency_key=ikey,
+                body_digest=canonical_body_sha256(body),
+                peer_uid_role="paios-broker",
+                request_id=rid,
+            )
+
+        return await handle_op(request, is_write=True, fn=_run)
+
+    async def post_feedback(request: Request) -> JSONResponse:
+        def _run(_req: Request, lease: LeaseClaims, body: bytes, rid: str):
+            data = _parse_json_body(body)
+            return 201, ctx.store.record_feedback(
+                lease, payload=data, peer_uid_role="paios-broker", request_id=rid
+            )
+
+        return await handle_op(request, is_write=True, fn=_run)
+
+    async def post_op_revocations(request: Request) -> JSONResponse:
+        """§3.3: unico `/v1/internal/*` sul piano operativo, firmato Broker, solo restrittivo."""
+        rid = _req_id(request)
+        try:
+            _check_peer_from_scope(request, ctx, "op")
+            token = _extract_bearer(request)
+            claims = verify_revocation_jws(token, ctx.broker_keyring, plane="op")
+            body = await _read_bounded_body(request)
+            data = _parse_json_body(body)
+            res = ctx.store.apply_revocations(
+                data, actor=str(claims.get("sub") or "paios-broker"),
+                peer_uid_role="paios-broker", request_id=rid,
+            )
+            return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid, extra=exc.extra)
+
+    async def post_mcp(request: Request):
+        """§3.4 + §4.5: MCP Streamable HTTP autenticato per richiesta e per chunk.
+        `Mcp-Session-Id` NON è mai credenziale; solo allowlist §4.5."""
+        rid = _req_id(request)
+        lease: LeaseClaims | None = None
+        acquired = False
+        try:
+            _check_peer_from_scope(request, ctx, "op")
+            # Autenticazione PRIMA del parsing body (§3.4 + §5.2): Mcp-Session-Id non basta mai
+            token = _extract_bearer(request)
+            lease = parse_and_validate_lease(token, ctx.broker_keyring)
+            hdr_pol = request.headers.get("x-policy-version")
+            if hdr_pol is not None and hdr_pol != lease.policy_version:
+                raise ApiError(400, "INVALID_PAYLOAD", "X-Policy-Version non coincide con il token")
+
+            if not ctx.limiter.acquire(lease.sub):
+                return _error_response(429, "RATE_LIMITED", "limite richieste concorrenti superato", rid)
+            acquired = True
+
+            body = await _read_bounded_body(request)
+            rpc = _parse_json_body(body)
+            method = rpc.get("method")
+            params = rpc.get("params") or {}
+            rpc_id = rpc.get("id")
+
+            # Determina se muta stato e verifica stato di sistema / revoche
+            tool_name = params.get("name", "") if method == "tools/call" else ""
+            is_write = tool_name in {"store_memory", "update_memory", "delete_memory", "desk", "desk_log"}
+            ctx.store.check_operational_access(lease, is_write=is_write)
+
+            if method == "tools/list":
+                result = {"tools": [{"name": n} for n in sorted(MCP_OP_ALLOWLIST)]}
+            elif method == "tools/call":
+                if tool_name not in MCP_OP_ALLOWLIST:
+                    return _error_response(403, "ACL_DENIED", f"tool non consentito sul piano operativo: {tool_name}", rid)
+                args = params.get("arguments") or {}
+                if tool_name == "recall":
+                    out = ctx.store.search(
+                        lease,
+                        query=str(args.get("query") or ""),
+                        allowed_namespaces=args.get("allowed_namespaces"),
+                        limit=int(args.get("limit", 5)),
+                        peer_uid_role="paios-broker",
+                        request_id=rid,
+                    )
+                elif tool_name == "get_memory":
+                    out = ctx.store.get_memory(
+                        lease, uid=str(args.get("uid") or ""), peer_uid_role="paios-broker", request_id=rid
+                    )
+                elif tool_name == "get_context":
+                    out = ctx.store.compile_context(
+                        lease,
+                        payload={
+                            "task_id": lease.task_id,
+                            "query": str(args.get("task_description") or args.get("query") or "context"),
+                            "allowed_namespaces": args.get("allowed_namespaces"),
+                            "max_tokens": int(args.get("max_tokens", 600)),
+                        },
+                        peer_uid_role="paios-broker",
+                        request_id=rid,
+                    )
+                elif tool_name == "related_memories":
+                    out = {"data": ctx.store.scoped_related(lease, str(args.get("uid") or ""), int(args.get("limit", 5)))}
+                elif tool_name == "brain_status":
+                    out = {"data": ctx.store.scoped_status(lease)}
+                elif tool_name == "manual":
+                    out = {"data": {"tools": sorted(MCP_OP_ALLOWLIST)}}
+                elif tool_name == "store_memory":
+                    ikey = str(args.get("idempotency_key") or rid)
+                    _, out = ctx.store.create_memory(
+                        lease,
+                        payload={
+                            "namespace": args.get("namespace"),
+                            "title": args.get("title"),
+                            "content": args.get("content"),
+                            "tags": args.get("tags") or [],
+                            "kind": args.get("kind") or "semantic",
+                            "sensitivity": args.get("sensitivity"),
+                            "status": args.get("status"),
+                            "origin": args.get("origin"),
+                            "source_trust": args.get("source_trust"),
+                        },
+                        idempotency_key=ikey,
+                        body_digest=canonical_body_sha256(body),
+                        owner_attested=False,
+                        peer_uid_role="paios-broker",
+                        request_id=rid,
+                    )
+                elif tool_name == "update_memory":
+                    patch_payload = {
+                        k: args[k]
+                        for k in ("expected_revision", "content", "tags", "sensitivity", "valid_from", "valid_to")
+                        if k in args
+                    }
+                    out = ctx.store.patch_memory(
+                        lease,
+                        uid=str(args.get("uid") or ""),
+                        payload=patch_payload,
+                        peer_uid_role="paios-broker",
+                        request_id=rid,
+                    )
+                elif tool_name == "delete_memory":
+                    out = ctx.store.delete_memory(
+                        lease,
+                        uid=str(args.get("uid") or ""),
+                        actor=lease.sub,
+                        peer_uid_role="paios-broker",
+                        request_id=rid,
+                    )
+                elif tool_name in ("desk", "desk_log"):
+                    ikey = str(args.get("idempotency_key") or rid)
+                    handoff_payload = {
+                        k: v for k, v in args.items() if k != "idempotency_key"
+                    }
+                    _, out = ctx.store.upsert_handoff(
+                        lease,
+                        payload=handoff_payload,
+                        idempotency_key=ikey,
+                        body_digest=canonical_body_sha256(body),
+                        peer_uid_role="paios-broker",
+                        request_id=rid,
+                    )
+                elif tool_name == "desk_read":
+                    out = ctx.store.compile_context(
+                        lease,
+                        payload={
+                            "task_id": lease.task_id,
+                            "query": str(args.get("slug") or "handoff"),
+                            "allowed_namespaces": args.get("allowed_namespaces"),
+                            "max_tokens": 256,
+                            "include_handoff": True,
+                        },
+                        peer_uid_role="paios-broker",
+                        request_id=rid,
+                    )
+                else:
+                    return _error_response(400, "INVALID_PAYLOAD", f"tool MCP non mappato: {tool_name}", rid)
+                result = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]}
+            else:
+                return _error_response(400, "INVALID_PAYLOAD", f"metodo JSON-RPC non supportato: {method!r}", rid)
+
+            wants_sse = "text/event-stream" in (request.headers.get("accept") or "")
+            if wants_sse:
+                # Verifica prima di aprire lo stream
+                _recheck_before_return(ctx, lease, is_write=is_write)
+
+                async def _stream() -> AsyncIterator[bytes]:
+                    # §3.4: rivalida il lease prima di OGNI chunk emesso (W03)
+                    chunks = [
+                        {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 50}},
+                        {"jsonrpc": "2.0", "id": rpc_id, "result": result},
+                    ]
+                    for ch in chunks:
+                        try:
+                            _recheck_before_return(ctx, lease, is_write=is_write)
+                        except (AuthError, ApiError):
+                            return
+                        frame = json.dumps(ch, ensure_ascii=False)
+                        yield f"event: message\ndata: {frame}\n\n".encode("utf-8")
+
+                return StreamingResponse(
+                    _stream(),
+                    media_type="text/event-stream",
+                    headers={
+                        "X-Request-Id": rid,
+                        "X-Correlation-Id": lease.correlation_id,
+                    },
+                )
+
+            _recheck_before_return(ctx, lease, is_write=is_write)
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": rpc_id, "result": result},
+                headers={
+                    "X-Request-Id": rid,
+                    "X-Correlation-Id": lease.correlation_id,
+                },
+            )
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid, extra=exc.extra)
+        finally:
+            if acquired and lease is not None:
+                ctx.limiter.release(lease.sub)
+
+    routes = [
+        Route("/v1/health", health, methods=["GET"]),
+        Route("/v1/memories", post_memories, methods=["POST"]),
+        Route("/v1/memories/{uid}", get_memory, methods=["GET"]),
+        Route("/v1/memories/{uid}", patch_memory, methods=["PATCH"]),
+        Route("/v1/memories/{uid}", delete_memory, methods=["DELETE"]),
+        Route("/v1/search", post_search, methods=["POST"]),
+        Route("/v1/context", post_context, methods=["POST"]),
+        Route("/v1/handoffs", post_handoffs, methods=["POST"]),
+        Route("/v1/feedback", post_feedback, methods=["POST"]),
+        Route("/v1/internal/revocations", post_op_revocations, methods=["POST"]),
+        Route("/mcp", post_mcp, methods=["POST"]),
+    ]
+    return Starlette(routes=routes)
+
+
+# ── App Amministrativa (`wadachi-admin.sock`) ─────────────────
+
+def create_admin_app(ctx: ServerContext) -> Starlette:
+    async def health(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            _check_peer_from_scope(request, ctx, "admin")
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        with ctx.store.store._conn() as conn:
+            sv = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] or 0
+        return JSONResponse(
+            {
+                "status": ctx.store.health_status_string(),
+                "version": __version__,
+                "schema_version": sv,
+            },
+            headers={"X-Request-Id": rid},
+        )
+
+    async def post_heartbeat(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            _check_peer_from_scope(request, ctx, "admin")
+            token = _extract_bearer(request)
+            claims = verify_heartbeat_jws(token, ctx.sovereign_keyring)
+            body = await _read_bounded_body(request)
+            data = _parse_json_body(body)
+            res = ctx.store.apply_heartbeat(
+                data, actor=str(claims.get("sub") or "paios-supervisor"),
+                peer_uid_role="paios-supervisor", request_id=rid,
+            )
+            return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid, extra=exc.extra)
+
+    async def post_admin_revocations(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            _check_peer_from_scope(request, ctx, "admin")
+            token = _extract_bearer(request)
+            claims = verify_revocation_jws(token, ctx.sovereign_keyring, plane="admin")
+            body = await _read_bounded_body(request)
+            data = _parse_json_body(body)
+            res = ctx.store.apply_revocations(
+                data, actor=str(claims.get("sub") or "paios-supervisor"),
+                peer_uid_role="paios-supervisor", request_id=rid,
+            )
+            return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid, extra=exc.extra)
+
+    async def post_emergency_stop(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            _check_peer_from_scope(request, ctx, "admin")
+            token = _extract_bearer(request)
+            claims = verify_emergency_stop_jws(token, ctx.sovereign_keyring)
+            body = await _read_bounded_body(request)
+            data = _parse_json_body(body)
+            res = ctx.store.trigger_emergency_stop(
+                data, actor=str(claims.get("sub") or "paios-sovereign"),
+                peer_uid_role="paios-supervisor", request_id=rid,
+            )
+            return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid, extra=exc.extra)
+
+    async def post_resume(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            _check_peer_from_scope(request, ctx, "admin")
+            token = _extract_bearer(request)
+            claims = verify_resume_jws(token, ctx.sovereign_keyring)
+            body = await _read_bounded_body(request)
+            data = _parse_json_body(body)
+            # Verifica coerenza tra body e claim firmati
+            for k in ("stop_id", "nonce"):
+                if k in data and data[k] != claims.get(k):
+                    raise ApiError(400, "INVALID_PAYLOAD", f"mismatch body/token per {k}")
+            merged = {**data, "stop_id": claims["stop_id"], "nonce": claims["nonce"]}
+            res = ctx.store.resume_from_emergency_stop(
+                merged, actor=str(claims.get("approved_by") or "owner"),
+                peer_uid_role="paios-supervisor", request_id=rid,
+            )
+            return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid, extra=exc.extra)
+
+    def _auth_admin_request(
+        request: Request, body: bytes, *, require_step_up: bool = False
+    ) -> AdminClaims:
+        _check_peer_from_scope(request, ctx, "admin")
+        token = _extract_bearer(request)
+        claims = verify_admin_jws(
+            token,
+            ctx.sovereign_keyring,
+            method=request.method,
+            path=request.url.path,
+            body=body,
+            require_step_up=require_step_up,
+        )
+        ctx.store.consume_admin_jti(claims.jti, claims.exp)
+        return claims
+
+    async def get_audit(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            _auth_admin_request(request, b"", require_step_up=False)
+            after_seq = int(request.query_params.get("after_seq", "0"))
+            limit = int(request.query_params.get("limit", "200"))
+            events = ctx.store.pull_audit_events(after_seq=after_seq, limit=limit)
+            return JSONResponse({"request_id": rid, "data": {"events": events, "count": len(events)}})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid)
+
+    async def post_exports(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            body = await _read_bounded_body(request)
+            data = _parse_json_body(body)
+            # §5.4: il client non indica mai un percorso di export
+            if any(k in data for k in ("path", "out", "output", "dir", "dest")):
+                raise ApiError(400, "INVALID_PAYLOAD", "il client non può specificare percorsi di export")
+            claims = _auth_admin_request(request, body, require_step_up=True)
+            manifest = ctx.store.admin_export(
+                actor=claims.sub, peer_uid_role="paios-supervisor", request_id=rid
+            )
+            return JSONResponse({"request_id": rid, "data": manifest})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid)
+
+    async def post_promote(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            body = await _read_bounded_body(request)
+            data = _parse_json_body(body)
+            claims = _auth_admin_request(request, body, require_step_up=False)
+            res = ctx.store.admin_promote(
+                uid=str(data.get("uid") or ""),
+                target_status=str(data.get("status") or "verified"),
+                target_sensitivity=data.get("sensitivity"),
+                has_step_up=("step_up" in claims.amr),
+                actor=claims.sub,
+                peer_uid_role="paios-supervisor",
+                request_id=rid,
+            )
+            return JSONResponse({"request_id": rid, "data": res})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid)
+
+    async def get_tombstones(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            _auth_admin_request(request, b"", require_step_up=False)
+            return JSONResponse({"request_id": rid, "data": ctx.store.admin_list_tombstones()})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+
+    async def admin_delete_memory(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        uid = request.path_params["uid"]
+        try:
+            body = await _read_bounded_body(request)
+            claims = _auth_admin_request(request, body, require_step_up=True)
+            res = ctx.store.delete_memory(
+                None, uid=uid, reason_code="admin_delete",
+                actor=claims.sub, peer_uid_role="paios-supervisor",
+                request_id=rid, is_admin=True,
+            )
+            return JSONResponse(res)
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid)
+
+    async def get_inspect_memory(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        uid = request.path_params["uid"]
+        try:
+            _auth_admin_request(request, b"", require_step_up=False)
+            return JSONResponse({"request_id": rid, "data": ctx.store.admin_inspect_memory(uid)})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid)
+
+    async def delete_tombstone(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        uid = request.path_params["uid"]
+        try:
+            body = await _read_bounded_body(request)
+            claims = _auth_admin_request(request, body, require_step_up=True)
+            res = ctx.store.admin_purge_tombstone(
+                uid=uid, actor=claims.sub, peer_uid_role="paios-supervisor", request_id=rid
+            )
+            return JSONResponse({"request_id": rid, "data": res})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid)
+
+    async def post_retention(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            body = await _read_bounded_body(request)
+            data = _parse_json_body(body)
+            claims = _auth_admin_request(request, body, require_step_up=True)
+            max_ver = int(data.get("max_versions_per_memory", 5))
+            res = ctx.store.admin_run_retention(
+                actor=claims.sub,
+                peer_uid_role="paios-supervisor",
+                request_id=rid,
+                max_versions_per_memory=max_ver,
+            )
+            return JSONResponse({"request_id": rid, "data": res})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid)
+
+    routes = [
+        Route("/v1/health", health, methods=["GET"]),
+        Route("/v1/internal/heartbeat", post_heartbeat, methods=["POST"]),
+        Route("/v1/internal/revocations", post_admin_revocations, methods=["POST"]),
+        Route("/v1/internal/emergency-stop", post_emergency_stop, methods=["POST"]),
+        Route("/v1/internal/resume", post_resume, methods=["POST"]),
+        Route("/v1/admin/audit", get_audit, methods=["GET"]),
+        Route("/v1/admin/exports", post_exports, methods=["POST"]),
+        Route("/v1/admin/promote", post_promote, methods=["POST"]),
+        Route("/v1/admin/tombstones", get_tombstones, methods=["GET"]),
+        Route("/v1/admin/tombstones/{uid}", delete_tombstone, methods=["DELETE"]),
+        Route("/v1/admin/retention", post_retention, methods=["POST"]),
+        Route("/v1/admin/memories/{uid}", admin_delete_memory, methods=["DELETE"]),
+        Route("/v1/admin/inspect/{uid}", get_inspect_memory, methods=["GET"]),
+    ]
+    return Starlette(routes=routes)
+
+
+# ── Dual-UDS ASGI Launcher con verifica peer-UID su accept() ──
+
+class PeerEnforcingUDSSocket(socket.socket):
+    """Socket UDS che chiama `get_peer_uid()` su ogni `accept()` prima del parsing HTTP (§2.1)."""
+
+    def __init__(
+        self,
+        *,
+        expected_uid: int | None,
+        plane: str,
+        server_store: ServerStore,
+    ):
+        super().__init__(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._expected_uid = expected_uid
+        self._plane = plane
+        self._server_store = server_store
+
+    def accept(self):  # type: ignore[override]
+        conn, addr = super().accept()
+        try:
+            actual_uid = get_peer_uid(conn)
+            check_peer_uid_policy(
+                actual_uid,
+                self._expected_uid,
+                plane=self._plane,
+                server_store=self._server_store,
+            )
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            # Segnala al selector loop di asyncio che non c'è una connessione valida
+            raise BlockingIOError("peer UID rifiutato")
+        return conn, addr
+
+
+class _UDSPeerVerifiedMiddleware:
+    """Inietta `scope['peer_uid']` sulle connessioni già validate da `PeerEnforcingUDSSocket`."""
+
+    def __init__(self, app, verified_uid: int | None):
+        self.app = app
+        self.verified_uid = verified_uid
+
+    async def __call__(self, scope, receive, send):
+        if self.verified_uid is not None and scope.get("type") == "http":
+            scope = dict(scope)
+            scope.setdefault("peer_uid", self.verified_uid)
+        await self.app(scope, receive, send)
+
+
+def _bind_uds_socket(
+    path: str | Path,
+    *,
+    mode: int = 0o660,
+    expected_uid: int | None = None,
+    plane: str = "op",
+    server_store: ServerStore | None = None,
+) -> socket.socket:
+    sp = Path(path)
+    if sp.exists():
+        sp.unlink()
+    if server_store is not None:
+        sock: socket.socket = PeerEnforcingUDSSocket(
+            expected_uid=expected_uid, plane=plane, server_store=server_store
+        )
+    else:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o077)
+    try:
+        sock.bind(str(sp))
+        os.chmod(sp, mode)
+    finally:
+        os.umask(old_umask)
+    sock.listen(128)
+    sock.setblocking(False)
+    return sock
+
+
+async def run_dual_server(
+    ctx: ServerContext,
+    *,
+    op_socket: str | None = None,
+    admin_socket: str | None = None,
+    dev_tcp: str | None = None,
+    dev_admin_tcp: str | None = None,
+    expected_dir_owner_uid: int | None = None,
+) -> None:
+    """Avvia i due listener ASGI (op + admin) in un unico event loop con SIGHUP reload."""
+    import uvicorn
+
+    op_app = create_op_app(ctx)
+    admin_app = create_admin_app(ctx)
+
+    loop = asyncio.get_running_loop()
+    try:
+        loop.add_signal_handler(signal.SIGHUP, ctx.reload_keyrings)
+    except (NotImplementedError, ValueError):
+        pass
+
+    servers: list[uvicorn.Server] = []
+    bound_sockets: list[socket.socket] = []
+
+    if dev_tcp or dev_admin_tcp:
+        validate_dev_tcp_allowed(ctx.store.brain_dir)
+        op_host, op_port_s = (dev_tcp or "127.0.0.1:8765").rsplit(":", 1)
+        ad_host, ad_port_s = (dev_admin_tcp or "127.0.0.1:8766").rsplit(":", 1)
+        if op_host not in ("127.0.0.1", "localhost") or ad_host not in ("127.0.0.1", "localhost"):
+            raise PermissionError("--dev-tcp consente solo bind loopback (127.0.0.1)")
+        servers.append(uvicorn.Server(uvicorn.Config(op_app, host=op_host, port=int(op_port_s), log_level="warning")))
+        servers.append(uvicorn.Server(uvicorn.Config(admin_app, host=ad_host, port=int(ad_port_s), log_level="warning")))
+        await asyncio.gather(*(s.serve() for s in servers))
+        return
+
+    if not op_socket or not admin_socket:
+        raise ValueError("in produzione servono sia --op-socket sia --admin-socket")
+
+    verify_uds_directory(op_socket, expected_owner_uid=expected_dir_owner_uid)
+    verify_uds_directory(admin_socket, expected_owner_uid=expected_dir_owner_uid)
+
+    op_sock = _bind_uds_socket(
+        op_socket,
+        mode=0o660,
+        expected_uid=ctx.allowed_op_uid,
+        plane="op",
+        server_store=ctx.store,
+    )
+    ad_sock = _bind_uds_socket(
+        admin_socket,
+        mode=0o660,
+        expected_uid=ctx.allowed_admin_uid,
+        plane="admin",
+        server_store=ctx.store,
+    )
+    bound_sockets.extend([op_sock, ad_sock])
+
+    op_wrapped = _UDSPeerVerifiedMiddleware(op_app, ctx.allowed_op_uid)
+    ad_wrapped = _UDSPeerVerifiedMiddleware(admin_app, ctx.allowed_admin_uid)
+
+    op_srv = uvicorn.Server(uvicorn.Config(op_wrapped, log_level="warning"))
+    ad_srv = uvicorn.Server(uvicorn.Config(ad_wrapped, log_level="warning"))
+    try:
+        await asyncio.gather(
+            op_srv.serve(sockets=[op_sock]),
+            ad_srv.serve(sockets=[ad_sock]),
+        )
+    finally:
+        for s in bound_sockets:
+            s.close()

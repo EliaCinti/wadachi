@@ -2780,9 +2780,14 @@ class ServerStore:
 
     @staticmethod
     def _version_label(v: Any) -> tuple[str, str]:
-        """(etichetta, contenuto) di una versione salvata. Senza etichetta registrata
-        (versioni scritte dal server legacy) → la più alta: fail-closed."""
-        sens = v["sensitivity"] if v["sensitivity"] in SENSITIVITY_ORDER else "restricted"
+        """(etichetta, contenuto) di una versione salvata.
+
+        Un'etichetta che non si può dimostrare (NULL: versione scritta dal server
+        legacy prima della 0005; oppure un valore sconosciuto) vale `excluded`:
+        mai sul piano operativo, nemmeno come data in `memory_history` (R2-01).
+        Si riapre solo con una riclassificazione autorevole dal canale admin."""
+        raw = v["sensitivity"]
+        sens = raw if isinstance(raw, str) and raw in SENSITIVITY_ORDER else "excluded"
         return sens, parse_memory_file(v["content"]).content
 
     def scoped_history(self, lease: LeaseClaims, *, uid: str, peer_uid_role: str, request_id: str) -> dict[str, Any]:

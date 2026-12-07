@@ -13,8 +13,8 @@ Migrazione v5 — durabilità Server Mode (correzioni W-P1.1, additiva).
     e `hash_format` dentro il payload canonico (W11-12). Le righe esistenti
     restano 1 e si verificano come tali; dopo la prima riga 2 non si torna a 1.
   - `memory_versions.sensitivity`: etichetta della versione al momento in cui è
-    stata sostituita (W11-13, `memory_history`/`as_of`). NULL = sconosciuta,
-    trattata come la più alta.
+    stata sostituita (W11-13, `memory_history`/`as_of`). NULL = non dimostrata,
+    trattata come `excluded` dal piano operativo (R2-01).
 
 REGOLA FERREA (`migrations/__init__.py`): una `conn.execute()` per statement.
 """

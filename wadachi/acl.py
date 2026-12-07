@@ -130,7 +130,9 @@ class Grant:
         if capability not in self.capabilities:
             return False
         if sensitivity is not None:
-            if sensitivity == "excluded":
+            # Un'etichetta fuori dall'ordine non è confrontabile: si nega (R2-01),
+            # invece di sollevare KeyError a valle.
+            if sensitivity == "excluded" or sensitivity not in SENSITIVITY_ORDER:
                 return False
             if not sensitivity_le(sensitivity, self.max_sensitivity):
                 return False

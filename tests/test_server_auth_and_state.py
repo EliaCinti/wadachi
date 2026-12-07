@@ -342,7 +342,8 @@ def test_in_flight_revocation_blocks_rest_and_mcp_sse_and_mcp_session_id_is_not_
     r_sse = op.post(
         "/mcp",
         headers={"Authorization": f"Bearer {tok_sse}", "Accept": "text/event-stream"},
-        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "architettura"}}},
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "recall", "arguments": {"query": "architettura"}, "_meta": {"progressToken": "p-1"}}},
     )
     assert r_sse.status_code == 200
     # Chunk di progress emesso, ma il chunk con i dati NON deve essere emesso!

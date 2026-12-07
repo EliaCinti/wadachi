@@ -12,12 +12,15 @@ Migrazione v5 — durabilità Server Mode (correzioni W-P1.1, additiva).
   - `audit_events.hash_format`: 1 = formato v1 (seq fuori dall'hash), 2 = `seq`
     e `hash_format` dentro il payload canonico (W11-12). Le righe esistenti
     restano 1 e si verificano come tali; dopo la prima riga 2 non si torna a 1.
+  - `memory_versions.sensitivity`: etichetta della versione al momento in cui è
+    stata sostituita (W11-13, `memory_history`/`as_of`). NULL = sconosciuta,
+    trattata come la più alta.
 
 REGOLA FERREA (`migrations/__init__.py`): una `conn.execute()` per statement.
 """
 
 VERSION = 5
-DESCRIPTION = "server_mode_durability: journal relativo + file_hash, event_id tombstone, emergency_stops, audit hash_format"
+DESCRIPTION = "server_mode_durability: journal relativo + file_hash, event_id tombstone, emergency_stops, audit hash_format, etichetta versioni"
 
 
 def _has_column(conn, table: str, col: str) -> bool:
@@ -35,6 +38,8 @@ def up(conn):
             conn.execute(f"ALTER TABLE write_journal ADD COLUMN {col} {spec}")
     if not _has_column(conn, "tombstones", "event_id"):
         conn.execute("ALTER TABLE tombstones ADD COLUMN event_id TEXT NOT NULL DEFAULT ''")
+    if not _has_column(conn, "memory_versions", "sensitivity"):
+        conn.execute("ALTER TABLE memory_versions ADD COLUMN sensitivity TEXT")
     if not _has_column(conn, "audit_events", "hash_format"):
         conn.execute("ALTER TABLE audit_events ADD COLUMN hash_format INTEGER NOT NULL DEFAULT 1")
     if not _has_column(conn, "memories", "disputes_uid"):

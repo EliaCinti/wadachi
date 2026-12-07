@@ -33,7 +33,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 
@@ -1727,8 +1727,8 @@ class ServerStore:
 
                 if new_content is not None:
                     conn.execute(
-                        "INSERT INTO memory_versions (memory_id, content, replaced_at) VALUES (?, ?, ?)",
-                        (row["id"], self._render_projection(row, old_content), now),
+                        "INSERT INTO memory_versions (memory_id, content, replaced_at, sensitivity) VALUES (?, ?, ?, ?)",
+                        (row["id"], self._render_projection(row, old_content), now, row["sensitivity"]),
                     )
 
                 new_fields = dict(row)
@@ -2605,19 +2605,18 @@ class ServerStore:
 
     # ── Scoped Graph Traversal & Metadata (§4.4, §4.5, W23) ───
 
-    def scoped_related(self, lease: LeaseClaims, uid: str, limit: int = 5) -> list[dict[str, Any]]:
-        """§4.4.3 (W23, W11-10): grafo costruito SOLO con i nodi autorizzati, poi il limite.
+    def _scoped_graph(self, eff_scope: dict[str, Grant], anchor_uid: str | None, lease: LeaseClaims):
+        """Grafo costruito SOLO con i nodi autorizzati (W11-10), in un solo snapshot.
 
-        Il grafo globale sceglie i vicini semantici (kNN) fra tutti i nodi del
-        brain: nodi fuori scope occuperebbero posti e cambierebbero gli archi fra
-        nodi in scope. Qui nodi, archi e limite vedono solo lo scope del lease.
-        Le decisioni non hanno namespace e non entrano.
+        Ritorna (grafo, righe visibili per id, riga ancora o None). Le decisioni
+        legacy non hanno namespace e non entrano.
         """
-        eff_scope = intersect_scope(lease.grants, None, required_capability="read")
         with self._read_snapshot() as conn:
-            anchor = self._fetch_visible_memory_row(conn, uid, lease, required_cap="read")
-            if anchor is None:
-                raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
+            anchor = None
+            if anchor_uid is not None:
+                anchor = self._fetch_visible_memory_row(conn, anchor_uid, lease, required_cap="read")
+                if anchor is None:
+                    raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
             visible_rows = self._query_in_scope_candidates(conn, eff_scope)
             contents = self._fts_contents(conn, [r["uid"] for r in visible_rows])
             visible_ids = {r["id"] for r in visible_rows}
@@ -2628,9 +2627,6 @@ class ServerStore:
                 ).fetchall()
                 if r["memory_id"] in visible_ids and r["superseded_by"] in visible_ids
             ]
-        if anchor["id"] not in visible_ids:
-            return []
-        visible_by_id = {r["id"]: r for r in visible_rows}
 
         class _ScopedSource:
             def get_memories_for_embedding(self, _project=None):
@@ -2651,7 +2647,19 @@ class ServerStore:
 
         from wadachi.graph import MemoryGraph
 
-        g = MemoryGraph(_ScopedSource()).build()
+        return MemoryGraph(_ScopedSource()).build(), {r["id"]: r for r in visible_rows}, anchor
+
+    def scoped_related(self, lease: LeaseClaims, uid: str, limit: int = 5) -> list[dict[str, Any]]:
+        """§4.4.3 (W23, W11-10): grafo costruito SOLO con i nodi autorizzati, poi il limite.
+
+        Il grafo globale sceglie i vicini semantici (kNN) fra tutti i nodi del
+        brain: nodi fuori scope occuperebbero posti e cambierebbero gli archi fra
+        nodi in scope. Qui nodi, archi e limite vedono solo lo scope del lease.
+        """
+        eff_scope = intersect_scope(lease.grants, None, required_capability="read")
+        g, visible_by_id, anchor = self._scoped_graph(eff_scope, uid, lease)
+        if anchor["id"] not in visible_by_id:
+            return []
         out = []
         for item in g.related(anchor["id"], limit=limit):
             r = visible_by_id.get(item.get("id"))
@@ -2675,6 +2683,253 @@ class ServerStore:
             "namespaces": sorted(eff_scope.keys()),
             "memories_in_scope": len(visible),
         }
+
+    # ── Tool MCP §4.5 di sola lettura sull'effective scope (W11-13) ──
+    #
+    # Ogni risultato, contatore e posizione è calcolato sui soli record che il
+    # lease può leggere: nessun valore globale (id massimi, watermark del brain,
+    # nomi di altri namespace) attraversa il confine.
+
+    def _read_scope(self, lease: LeaseClaims, namespace: str | None) -> dict[str, Grant]:
+        try:
+            return intersect_scope(lease.grants, [namespace] if namespace else None, required_capability="read")
+        except PermissionError as exc:
+            raise ApiError(403, "ACL_DENIED", str(exc)) from exc
+
+    def _audit_read(self, lease: LeaseClaims, operation: str, namespaces: Iterable[str],
+                    *, peer_uid_role: str, request_id: str, object_uid: str = "") -> None:
+        self.record_audit(
+            actor=lease.sub, peer_uid_role=peer_uid_role, lease_id=lease.jti,
+            operation=operation, object_uid=object_uid, namespaces=list(namespaces),
+            policy_version=lease.policy_version, result="allow", status_code=200,
+            correlation_id=lease.correlation_id, request_id=request_id,
+        )
+
+    @staticmethod
+    def _row_meta(r: Any) -> dict[str, Any]:
+        return {
+            "uid": r["uid"], "namespace": r["namespace"], "title": escape_data_delimiters(r["title"]),
+            "category": r["category"], "kind": r["kind"], "status": r["status"],
+            "sensitivity": r["sensitivity"], "revision": r["revision"],
+            "created_at": r["created_at"], "updated_at": r["updated_at"], "trust": "untrusted_data",
+        }
+
+    def _envelope(self, lease: LeaseClaims, request_id: str, data: Any) -> dict[str, Any]:
+        return {"request_id": request_id, "correlation_id": lease.correlation_id,
+                "trust": "untrusted_data", "warnings": [], "data": data}
+
+    def scoped_list(self, lease: LeaseClaims, *, namespace: str | None = None, category: str | None = None,
+                    limit: int = 50, cursor: int = 0, peer_uid_role: str, request_id: str,
+                    operation: str = "MCP list_memories") -> dict[str, Any]:
+        limit, cursor = max(1, min(200, int(limit))), max(0, int(cursor))
+        eff = self._read_scope(lease, namespace)
+        with self._read_snapshot() as conn:
+            rows = self._query_in_scope_candidates(conn, eff)
+        if category:
+            rows = [r for r in rows if r["category"] == category]
+        rows.sort(key=lambda r: (r["updated_at"], r["uid"]), reverse=True)
+        page = rows[cursor:cursor + limit]
+        self._audit_read(lease, operation, eff.keys(), peer_uid_role=peer_uid_role, request_id=request_id)
+        return self._envelope(lease, request_id, {
+            "memories": [self._row_meta(r) for r in page], "count": len(page),
+            "next_cursor": cursor + limit if cursor + limit < len(rows) else None,
+        })
+
+    def scoped_watermark(self, lease: LeaseClaims, *, namespace: str | None = None,
+                         peer_uid_role: str, request_id: str) -> dict[str, Any]:
+        """Posizione = ultimo `updated_at` fra i record visibili (mai un contatore globale)."""
+        eff = self._read_scope(lease, namespace)
+        with self._read_snapshot() as conn:
+            rows = self._query_in_scope_candidates(conn, eff)
+        self._audit_read(lease, "MCP brain_watermark", eff.keys(), peer_uid_role=peer_uid_role, request_id=request_id)
+        return self._envelope(lease, request_id, {
+            "watermark": {"updated_at": max((r["updated_at"] for r in rows), default="")},
+        })
+
+    def scoped_changed_since(self, lease: LeaseClaims, *, watermark: Any, namespace: str | None = None,
+                             limit: int = 50, peer_uid_role: str, request_id: str) -> dict[str, Any]:
+        """Record visibili aggiornati dopo la posizione. Le cancellazioni non sono
+        elencate: un tombstone non porta l'etichetta e rivelerebbe l'esistenza."""
+        if not isinstance(watermark, dict) or not isinstance(watermark.get("updated_at"), str):
+            raise ApiError(400, "INVALID_PAYLOAD", "watermark deve essere l'oggetto restituito da brain_watermark")
+        since = watermark["updated_at"]
+        limit = max(1, min(200, int(limit)))
+        eff = self._read_scope(lease, namespace)
+        with self._read_snapshot() as conn:
+            rows = [r for r in self._query_in_scope_candidates(conn, eff) if r["updated_at"] > since]
+        rows.sort(key=lambda r: (r["updated_at"], r["uid"]))
+        page = rows[:limit]
+        self._audit_read(lease, "MCP changed_since", eff.keys(), peer_uid_role=peer_uid_role, request_id=request_id)
+        return self._envelope(lease, request_id, {
+            "memories": [self._row_meta(r) for r in page], "count": len(page),
+            "truncated": len(rows) > limit,
+            "watermark": {"updated_at": page[-1]["updated_at"] if page else since},
+        })
+
+    def scoped_projects(self, lease: LeaseClaims, *, peer_uid_role: str, request_id: str) -> dict[str, Any]:
+        eff = self._read_scope(lease, None)
+        with self._read_snapshot() as conn:
+            rows = self._query_in_scope_candidates(conn, eff)
+        counts = {ns: 0 for ns in eff}
+        for r in rows:
+            counts[r["namespace"]] += 1
+        self._audit_read(lease, "MCP list_projects", eff.keys(), peer_uid_role=peer_uid_role, request_id=request_id)
+        return self._envelope(lease, request_id, {
+            "namespaces": [{"namespace": ns, "memories": counts[ns]} for ns in sorted(counts)],
+        })
+
+    @staticmethod
+    def _version_label(v: Any) -> tuple[str, str]:
+        """(etichetta, contenuto) di una versione salvata. Senza etichetta registrata
+        (versioni scritte dal server legacy) → la più alta: fail-closed."""
+        sens = v["sensitivity"] if v["sensitivity"] in SENSITIVITY_ORDER else "restricted"
+        return sens, parse_memory_file(v["content"]).content
+
+    def scoped_history(self, lease: LeaseClaims, *, uid: str, peer_uid_role: str, request_id: str) -> dict[str, Any]:
+        """Storia delle modifiche: solo date, e solo delle versioni la cui etichetta
+        di allora è leggibile dal grant (un downgrade admin non apre il passato)."""
+        with self._read_snapshot() as conn:
+            row = self._fetch_visible_memory_row(conn, uid, lease, required_cap="read")
+            if row is None:
+                raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
+            versions = conn.execute(
+                "SELECT content, replaced_at, sensitivity FROM memory_versions WHERE memory_id = ? ORDER BY id ASC",
+                (row["id"],),
+            ).fetchall()
+        grant = {g.namespace: g for g in lease.grants}[row["namespace"]]
+        history = [
+            {"replaced_at": v["replaced_at"]}
+            for v in versions if grant.allows("read", self._version_label(v)[0])
+        ]
+        self._audit_read(lease, "MCP memory_history", [row["namespace"]], object_uid=uid,
+                         peer_uid_role=peer_uid_role, request_id=request_id)
+        return self._envelope(lease, request_id, {
+            "uid": uid, "current_revision": row["revision"], "history": history,
+        })
+
+    def scoped_as_of(self, lease: LeaseClaims, *, date: str, uid: str | None = None,
+                     namespace: str | None = None, limit: int = 15,
+                     peer_uid_role: str, request_id: str) -> dict[str, Any]:
+        """Contenuto com'era alla data, ricostruito dalla storia; ogni versione è
+        servita solo se la sua etichetta di allora è leggibile."""
+        if not isinstance(date, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(\+00:00|Z)?)?", date
+        ):
+            raise ApiError(400, "INVALID_PAYLOAD", "date ISO-8601 (UTC) obbligatoria")
+        # Stessa forma di `_utcnow()` per confronti fra stringhe
+        if len(date) == 10:
+            cutoff = date + "T23:59:59.999999+00:00"
+        else:
+            cutoff = date.replace("Z", "+00:00")
+            if not cutoff.endswith("+00:00"):
+                cutoff += "+00:00"
+        limit = max(1, min(50, int(limit)))
+        eff = self._read_scope(lease, namespace)
+        out = []
+        with self._read_snapshot() as conn:
+            if uid is not None:
+                row = self._fetch_visible_memory_row(conn, uid, lease, required_cap="read")
+                if row is None or row["namespace"] not in eff:
+                    raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
+                rows = [row]
+            else:
+                rows = self._query_in_scope_candidates(conn, eff)
+            rows = sorted((r for r in rows if r["created_at"] <= cutoff),
+                          key=lambda r: (r["created_at"], r["uid"]), reverse=True)
+            for r in rows:
+                if len(out) >= limit:
+                    break
+                grant = eff[r["namespace"]]
+                v = conn.execute(
+                    "SELECT content, sensitivity FROM memory_versions WHERE memory_id = ? AND replaced_at > ? ORDER BY id ASC LIMIT 1",
+                    (r["id"], cutoff),
+                ).fetchone()
+                if v is None:
+                    content = self._fts_contents(conn, [r["uid"]]).get(r["uid"], "")
+                    sens = r["sensitivity"]
+                else:
+                    sens, content = self._version_label(v)
+                if not grant.allows("read", sens):
+                    continue
+                out.append({**self._row_meta(r), "sensitivity_then": sens,
+                            "content": escape_data_delimiters(content)})
+        self._audit_read(lease, "MCP as_of", eff.keys(), object_uid=uid or "",
+                         peer_uid_role=peer_uid_role, request_id=request_id)
+        return self._envelope(lease, request_id, {"date": date, "memories": out, "count": len(out)})
+
+    def scoped_why(self, lease: LeaseClaims, *, question: str, namespace: str | None = None,
+                   limit: int = 2, peer_uid_role: str, request_id: str) -> dict[str, Any]:
+        """Decisioni pertinenti (category `decision`) con le memorie collegate, in scope."""
+        if not isinstance(question, str) or not question.strip():
+            raise ApiError(400, "INVALID_PAYLOAD", "question obbligatoria")
+        limit = max(1, min(10, int(limit)))
+        eff = self._read_scope(lease, namespace)
+        with self._read_snapshot() as conn:
+            ranked = [(r, body) for _, r, body in self._rank_in_scope(conn, eff, question)
+                      if r["category"] == "decision"][:limit]
+        items = []
+        for r, body in ranked:
+            try:
+                related = self.scoped_related(lease, r["uid"], limit=5)
+            except ApiError:
+                related = []
+            items.append({**self._row_meta(r), "content": escape_data_delimiters(body), "related": related})
+        self._audit_read(lease, "MCP why", eff.keys(), peer_uid_role=peer_uid_role, request_id=request_id)
+        return self._envelope(lease, request_id, {"decisions": items, "count": len(items)})
+
+    def scoped_recall_associative(self, lease: LeaseClaims, *, query: str, namespace: str | None = None,
+                                  limit: int = 5, peer_uid_role: str, request_id: str) -> dict[str, Any]:
+        """Risultati di `search` più i loro vicini nel grafo in scope (1 hop)."""
+        base = self.search(lease, query=query, allowed_namespaces=[namespace] if namespace else None,
+                           limit=limit, peer_uid_role=peer_uid_role, request_id=request_id)
+        seen = {e["uid"] for e in base["data"]["results"]}
+        associated = []
+        for e in base["data"]["results"]:
+            try:
+                neigh = self.scoped_related(lease, e["uid"], limit=3)
+            except ApiError:
+                continue
+            for n in neigh:
+                if n["uid"] not in seen and (namespace is None or n["namespace"] == namespace):
+                    seen.add(n["uid"])
+                    associated.append({**n, "via": e["uid"]})
+        return self._envelope(lease, request_id, {
+            "results": base["data"]["results"], "associated": associated[: limit * 3],
+        })
+
+    def scoped_memory_graph(self, lease: LeaseClaims, *, namespace: str | None = None,
+                            focus_uid: str | None = None, max_nodes: int = 200,
+                            peer_uid_role: str, request_id: str) -> dict[str, Any]:
+        """Forma del grafo costruito sui soli nodi in scope: archi, hub, isolati."""
+        eff = self._read_scope(lease, namespace)
+        g, visible_by_id, anchor = self._scoped_graph(eff, focus_uid, lease)
+        if anchor is not None and anchor["id"] not in visible_by_id:
+            raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
+        nodes = sorted(visible_by_id.values(), key=lambda r: (r["updated_at"], r["uid"]), reverse=True)[:max_nodes]
+        node_ids = {r["id"] for r in nodes}
+        edges, degree = {}, {r["uid"]: 0 for r in nodes}
+        for r in nodes:
+            for item in g.related(r["id"], limit=5):
+                other = visible_by_id.get(item.get("id"))
+                if other is None or other["id"] not in node_ids:
+                    continue
+                key = tuple(sorted((r["uid"], other["uid"]))) + (item["rel"],)
+                if key not in edges:
+                    edges[key] = {"from": r["uid"], "to": other["uid"], "rel": item["rel"]}
+                    degree[r["uid"]] += 1
+                    degree[other["uid"]] += 1
+        hubs = sorted(degree.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        focus = None
+        if anchor is not None:
+            focus = [e for e in edges.values() if anchor["uid"] in (e["from"], e["to"])]
+        self._audit_read(lease, "MCP memory_graph", eff.keys(), object_uid=focus_uid or "",
+                         peer_uid_role=peer_uid_role, request_id=request_id)
+        return self._envelope(lease, request_id, {
+            "nodes": len(nodes), "edges": list(edges.values()),
+            "hubs": [{"uid": u, "degree": d} for u, d in hubs if d > 0],
+            "orphans": sum(1 for d in degree.values() if d == 0),
+            "focus": focus, "truncated": len(visible_by_id) > max_nodes,
+        })
 
     # ── Operazioni Admin (/v1/admin/*) (§3.7, §5.4, §7, §8) ───
 

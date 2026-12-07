@@ -308,14 +308,18 @@ def test_graph_cache_omissions_status_and_mcp_allowlist_isolation(tmp_path):
     assert st_data["namespaces"] == ["project/alpha"]
     assert st_data["memories_in_scope"] == 2
 
-    # 5. Tool maintenance/legacy fuori allowlist bloccati con 403!
-    for forbidden in ("consolidate", "changed_since", "export_brain", "restore_brain", "memory_graph"):
+    # 5. Tool maintenance/legacy fuori dal catalogo §4.5: errore JSON-RPC, nessuna
+    # esecuzione, diniego in audit. (changed_since e memory_graph sono nel §4.5.)
+    for forbidden in ("consolidate", "sleep", "register_project", "export_brain", "restore_brain"):
         r_f = op.post(
             "/mcp",
             headers={"Authorization": f"Bearer {tok_alpha_only}"},
             json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": forbidden, "arguments": {}}},
         )
-        assert r_f.status_code == 403, f"tool {forbidden} doveva essere bloccato"
+        assert r_f.status_code == 200 and "result" not in r_f.json(), f"tool {forbidden} doveva essere bloccato"
+        assert r_f.json()["error"]["data"]["code"] == "ACL_DENIED"
+    denied = [e for e in h.store.pull_audit_events(after_seq=0, limit=1000) if e["operation"].startswith("MCP tools/call")]
+    assert len(denied) == 5 and all(e["result"] == "deny" for e in denied)
 
 
 # ── §6 Poisoning, Quarantena, Delimitatori, Segreti, Handoffs ──

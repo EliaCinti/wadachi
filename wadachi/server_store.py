@@ -22,7 +22,9 @@ from __future__ import annotations
 import hashlib
 import contextvars
 import json
+import math
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -1903,6 +1905,146 @@ class ServerStore:
         sql += " ORDER BY updated_at DESC"
         return conn.execute(sql, params).fetchall()
 
+    # ── Ranking delimitato dallo scope (W11-10) ───────────────
+
+    @contextmanager
+    def _read_snapshot(self):
+        """Una transazione di sola lettura: in WAL tutte le letture vedono lo stesso snapshot."""
+        conn = self.store._conn()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN")
+            yield conn
+        finally:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            conn.close()
+
+    @staticmethod
+    def _fts_contents(conn: sqlite3.Connection, uids: list[str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for i in range(0, len(uids), 500):
+            chunk = uids[i:i + 500]
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(f"SELECT uid, content FROM memories_fts WHERE uid IN ({ph})", chunk):
+                out[r["uid"]] = r["content"] or ""
+        return out
+
+    @staticmethod
+    def _fts_matching(conn: sqlite3.Connection, fts_q: str, uids: list[str]) -> set[str]:
+        """Solo filtro di match, ristretto ai candidati: l'appartenenza di un documento
+        al risultato di MATCH non dipende dagli altri documenti dell'indice."""
+        out: set[str] = set()
+        for i in range(0, len(uids), 500):
+            chunk = uids[i:i + 500]
+            ph = ",".join("?" for _ in chunk)
+            try:
+                rows = conn.execute(
+                    f"SELECT uid FROM memories_fts WHERE memories_fts MATCH ? AND uid IN ({ph})",
+                    [fts_q, *chunk],
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return set()
+            out.update(r["uid"] for r in rows)
+        return out
+
+    _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+
+    @classmethod
+    def _bm25_in_scope(
+        cls, docs: dict[str, str], terms: list[str], *, k1: float = 1.2, b: float = 0.75
+    ) -> dict[str, float]:
+        """BM25 con statistiche (N, df, lunghezza media) dei SOLI documenti autorizzati.
+
+        L'indice FTS globale calcola IDF e lunghezza media su tutto il brain:
+        un documento fuori scope cambierebbe l'ordine di quelli in scope (W11-10).
+        """
+        if not docs or not terms:
+            return {}
+        toks = {uid: [t.lower() for t in cls._TOKEN_RE.findall(text)] for uid, text in docs.items()}
+        n = len(toks)
+        avgdl = (sum(len(v) for v in toks.values()) / n) or 1.0
+        df = {t: sum(1 for v in toks.values() if t in v) for t in terms}
+        scores: dict[str, float] = {}
+        for uid, words in toks.items():
+            dl = len(words) or 1
+            sc = 0.0
+            for t in terms:
+                tf = words.count(t)
+                if not tf:
+                    continue
+                idf = math.log(1.0 + (n - df[t] + 0.5) / (df[t] + 0.5))
+                sc += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))
+            scores[uid] = sc
+        return scores
+
+    def _rank_in_scope(
+        self,
+        conn: sqlite3.Connection,
+        eff_scope: dict[str, Grant],
+        query: str,
+        *,
+        kinds: list[str] | None = None,
+        statuses: list[str] | None = None,
+        valid_at: str | None = None,
+    ) -> list[tuple[float, Any, str]]:
+        """Candidati autorizzati → (rrf, riga, contenuto) ordinati. Tutto dentro `conn`."""
+        candidates = self._query_in_scope_candidates(
+            conn, eff_scope, kinds=kinds, statuses=statuses, valid_at=valid_at
+        )
+        if not candidates:
+            return []
+        uids = [r["uid"] for r in candidates]
+        contents = self._fts_contents(conn, uids)
+
+        fts_ranks: dict[str, int] = {}
+        tokens = [t for t in query.replace('"', " ").split() if len(t) >= 2][:12]
+        if tokens:
+            matched = self._fts_matching(conn, " OR ".join(f'"{t}"' for t in tokens), uids)
+            if matched:
+                terms = [t.lower() for t in self._TOKEN_RE.findall(" ".join(tokens))]
+                bm = self._bm25_in_scope(
+                    {r["uid"]: f"{r['title']} {contents.get(r['uid'], '')}" for r in candidates if r["uid"] in matched},
+                    terms,
+                )
+                order = sorted(matched, key=lambda u: (-bm.get(u, 0.0), u))
+                fts_ranks = {u: i + 1 for i, u in enumerate(order)}
+
+        q_emb = embed_text(query) if _FASTEMBED_AVAILABLE else None
+        sem_pairs: list[tuple[float, str]] = []
+        if q_emb is not None:
+            for r in candidates:
+                emb = r["embedding"]
+                if emb is not None:
+                    vec = np.frombuffer(emb, dtype=np.float32)
+                else:
+                    vec = embed_text(f"{r['title']}. {contents.get(r['uid'], '')[:1000]}")
+                if vec is not None:
+                    sem_pairs.append((cosine_similarity(q_emb, vec), r["uid"]))
+        sem_pairs.sort(key=lambda x: (-x[0], x[1]))
+        sem_ranks = {uid: i + 1 for i, (sc, uid) in enumerate(sem_pairs) if sc >= 0.15}
+
+        q_low = query.lower()
+        scored: list[tuple[float, Any, str]] = []
+        for r in candidates:
+            uid = r["uid"]
+            body = contents.get(uid, "")
+            rrf = 0.0
+            if uid in fts_ranks:
+                rrf += 1.0 / (60.0 + fts_ranks[uid])
+            if uid in sem_ranks:
+                rrf += 1.0 / (60.0 + sem_ranks[uid])
+            if rrf == 0.0:
+                hay = f"{r['title']} {body}".lower()
+                if any(tok in hay for tok in q_low.split() if len(tok) >= 2):
+                    rrf = 0.005
+            if rrf > 0.0:
+                scored.append((rrf, r, body))
+        scored.sort(key=lambda x: (-x[0], x[1]["uid"]))
+        return scored
+
     def search(
         self,
         lease: LeaseClaims,
@@ -1917,7 +2059,7 @@ class ServerStore:
         peer_uid_role: str = "paios-broker",
         request_id: str = "",
     ) -> dict[str, Any]:
-        """POST /v1/search: pre-filtro ACL → FTS5 + semantica RRF, ZERO score grezzi (§5.2)."""
+        """POST /v1/search: scope → match e ranking sui soli candidati autorizzati, ZERO score grezzi (§5.2)."""
         if not isinstance(query, str) or not query.strip():
             raise ApiError(400, "INVALID_PAYLOAD", "query obbligatoria")
         if limit < 1 or limit > 50:
@@ -1936,78 +2078,20 @@ class ServerStore:
         except ValueError as exc:
             raise ApiError(400, "INVALID_PAYLOAD", str(exc)) from exc
 
-        with self.store._conn() as conn:
-            candidates = self._query_in_scope_candidates(
-                conn, eff_scope, kinds=kinds, statuses=statuses, valid_at=valid_at
+        with self._read_snapshot() as conn:
+            scored = self._rank_in_scope(
+                conn, eff_scope, query, kinds=kinds, statuses=statuses, valid_at=valid_at
             )
-            # Pre-filtered FTS5 match ONLY on candidate UIDs
-            fts_ranks: dict[str, int] = {}
-            if candidates:
-                tokens = [t for t in query.replace('"', " ").split() if len(t) >= 2]
-                if tokens:
-                    fts_q = " OR ".join(f'"{t}"' for t in tokens[:12])
-                    cand_uids = {r["uid"] for r in candidates}
-                    try:
-                        fts_rows = conn.execute(
-                            "SELECT uid FROM memories_fts WHERE memories_fts MATCH ? ORDER BY rank",
-                            (fts_q,),
-                        ).fetchall()
-                        rk = 1
-                        for fr in fts_rows:
-                            if fr["uid"] in cand_uids:
-                                fts_ranks[fr["uid"]] = rk
-                                rk += 1
-                    except sqlite3.OperationalError:
-                        pass
 
-        # Calcolo RRF sui soli candidati in-scope (+ coseno semantico se disponibile)
-        q_emb = embed_text(query) if (_FASTEMBED_AVAILABLE and candidates) else None
-        sem_pairs: list[tuple[float, str]] = []
-        contents_by_uid: dict[str, str] = {}
-        for r in candidates:
-            fp = self.brain_dir / _posix_rel(r["filepath"])
-            body = parse_memory_file(fp.read_text(encoding="utf-8")).content if fp.exists() else ""
-            contents_by_uid[r["uid"]] = body
-            if q_emb is not None:
-                emb = r["embedding"]
-                if emb is not None:
-                    vec = np.frombuffer(emb, dtype=np.float32)
-                else:
-                    vec = embed_text(f"{r['title']}. {body[:1000]}")
-                if vec is not None:
-                    sem_pairs.append((cosine_similarity(q_emb, vec), r["uid"]))
-
-        sem_pairs.sort(key=lambda x: x[0], reverse=True)
-        sem_ranks = {uid: i + 1 for i, (sc, uid) in enumerate(sem_pairs) if sc >= 0.15}
-
-        # Fallback lexical substring match se FTS5 non trova nulla (es. prefissi brevi)
-        q_low = query.lower()
-        scored: list[tuple[float, sqlite3.Row]] = []
-        for r in candidates:
-            uid = r["uid"]
-            rrf = 0.0
-            if uid in fts_ranks:
-                rrf += 1.0 / (60.0 + fts_ranks[uid])
-            if uid in sem_ranks:
-                rrf += 1.0 / (60.0 + sem_ranks[uid])
-            if rrf == 0.0:
-                hay = f"{r['title']} {contents_by_uid[uid]}".lower()
-                if any(tok in hay for tok in q_low.split() if len(tok) >= 2):
-                    rrf = 0.005
-            if rrf > 0.0:
-                scored.append((rrf, r))
-
-        scored.sort(key=lambda x: x[0], reverse=True)
         page = scored[cursor: cursor + limit]
         total_in_scope = len(scored)
 
         # Bucket di rilevanza calcolato SOLO sui record in-scope (zero score grezzi §5.2)
         max_rrf = scored[0][0] if scored else 1.0
         entries = []
-        for rrf, r in page:
+        for rrf, r, body in page:
             ratio = rrf / max_rrf if max_rrf > 0 else 0.0
             bucket = "high" if ratio >= 0.75 else ("medium" if ratio >= 0.4 else "low")
-            excerpt = escape_data_delimiters(contents_by_uid[r["uid"]][:300])
             entries.append({
                 "uid": r["uid"],
                 "namespace": r["namespace"],
@@ -2020,7 +2104,7 @@ class ServerStore:
                 "revision": r["revision"],
                 "relevance_bucket": bucket,
                 "trust": "untrusted_data",
-                "excerpt": excerpt,
+                "excerpt": escape_data_delimiters(body[:300]),
             })
 
         self.record_audit(
@@ -2133,40 +2217,28 @@ class ServerStore:
                     "data": cached_data,
                 }
 
-        # Recupera candidati SOLO in-scope
-        search_out = self.search(
-            lease,
-            query=query,
-            allowed_namespaces=list(eff_scope.keys()),
-            valid_at=valid_at,
-            limit=50,
-            peer_uid_role=peer_uid_role,
-            request_id=request_id,
-        )
-        raw_hits = search_out["data"]["results"]
-
         entries = []
         citations = []
         omissions = []
         seen_hashes: set[str] = set()
         used_tokens = 0
+        handoff_obj = None
 
-        with self.store._conn() as conn:
-            for item in raw_hits:
-                row = conn.execute("SELECT * FROM memories WHERE uid = ?", (item["uid"],)).fetchone()
-                if row is None:
-                    continue
+        # W11-10: ranking, record e handoff dalla stessa transazione di lettura.
+        # Ogni riga usata è una di quelle che il filtro di scope ha restituito in
+        # questo snapshot: nessuna seconda lettura per UID senza ricontrollo.
+        with self._read_snapshot() as conn:
+            ranked = self._rank_in_scope(conn, eff_scope, query, valid_at=valid_at)[:50]
+            for _rrf, row, body in ranked:
                 if row["status"] in ("superseded", "expired"):
                     omissions.append({"uid": row["uid"], "reason": row["status"]})
                     continue
-                chash = row["content_hash"] or sha256_hex(item["excerpt"].encode("utf-8"))
+                chash = row["content_hash"] or sha256_hex(body.encode("utf-8"))
                 if chash in seen_hashes:
                     omissions.append({"uid": row["uid"], "reason": "deduplicated"})
                     continue
                 seen_hashes.add(chash)
 
-                fp = self.brain_dir / _posix_rel(row["filepath"])
-                body = parse_memory_file(fp.read_text(encoding="utf-8")).content if fp.exists() else item["excerpt"]
                 framed = f"{DATA_BLOCK_START}\n{escape_data_delimiters(body[:1200])}\n{DATA_BLOCK_END}"
                 tok, _ = _estimate_tokens(framed, target_model)
                 if used_tokens + tok > max_tokens:
@@ -2193,15 +2265,15 @@ class ServerStore:
                     "source_hash": row["source_hash"] or f"sha256:{chash}",
                 })
 
-            handoff_obj = None
             if include_handoff and eff_scope:
-                ph = ",".join("?" for _ in eff_scope)
-                dm = conn.execute(
-                    f"SELECT * FROM desk_meta WHERE namespace IN ({ph}) AND state != 'done' "
-                    "ORDER BY revision DESC LIMIT 1",
+                # Solo desk leggibili col grant del loro namespace, scelti dopo il filtro
+                for dm in conn.execute(
+                    f"SELECT * FROM desk_meta WHERE namespace IN ({','.join('?' for _ in eff_scope)}) "
+                    "AND state != 'done' ORDER BY revision DESC",
                     list(eff_scope.keys()),
-                ).fetchone()
-                if dm is not None and eff_scope[dm["namespace"]].allows("read", dm["sensitivity"]):
+                ).fetchall():
+                    if not eff_scope[dm["namespace"]].allows("read", dm["sensitivity"]):
+                        continue
                     handoff_obj = {
                         "uid": dm["uid"],
                         "namespace": dm["namespace"],
@@ -2215,6 +2287,7 @@ class ServerStore:
                         "limits": json.loads(dm["limits"] or "[]"),
                         "trust": "untrusted_data",
                     }
+                    break
 
         pack_id = f"pack_{uuid7()}"
         expires_dt = datetime.now(timezone.utc) + timedelta(seconds=CONTEXT_PACK_TTL_SECONDS)
@@ -2230,6 +2303,13 @@ class ServerStore:
             "handoff": handoff_obj,
         }
 
+        self.record_audit(
+            actor=lease.sub, peer_uid_role=peer_uid_role, lease_id=lease.jti,
+            operation="POST /v1/context", object_uid=pack_id,
+            namespaces=list(eff_scope.keys()), policy_version=lease.policy_version,
+            result="allow", status_code=200,
+            correlation_id=lease.correlation_id, request_id=request_id,
+        )
         with self._lock:
             exp_epoch = time.time() + CONTEXT_PACK_TTL_SECONDS
             self._context_cache[ckey] = (exp_epoch, pack_data)
@@ -2469,34 +2549,64 @@ class ServerStore:
     # ── Scoped Graph Traversal & Metadata (§4.4, §4.5, W23) ───
 
     def scoped_related(self, lease: LeaseClaims, uid: str, limit: int = 5) -> list[dict[str, Any]]:
-        """§4.4.3 (W23): filtra OGNI hop del grafo; archi fuori scope eliminati in silenzio."""
+        """§4.4.3 (W23, W11-10): grafo costruito SOLO con i nodi autorizzati, poi il limite.
+
+        Il grafo globale sceglie i vicini semantici (kNN) fra tutti i nodi del
+        brain: nodi fuori scope occuperebbero posti e cambierebbero gli archi fra
+        nodi in scope. Qui nodi, archi e limite vedono solo lo scope del lease.
+        Le decisioni non hanno namespace e non entrano.
+        """
         eff_scope = intersect_scope(lease.grants, None, required_capability="read")
-        with self.store._conn() as conn:
+        with self._read_snapshot() as conn:
             anchor = self._fetch_visible_memory_row(conn, uid, lease, required_cap="read")
             if anchor is None:
                 raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
             visible_rows = self._query_in_scope_candidates(conn, eff_scope)
+            contents = self._fts_contents(conn, [r["uid"] for r in visible_rows])
+            visible_ids = {r["id"] for r in visible_rows}
+            supersessions = [
+                (r["memory_id"], r["superseded_by"])
+                for r in conn.execute(
+                    "SELECT memory_id, superseded_by FROM beliefs WHERE superseded_by IS NOT NULL"
+                ).fetchall()
+                if r["memory_id"] in visible_ids and r["superseded_by"] in visible_ids
+            ]
+        if anchor["id"] not in visible_ids:
+            return []
         visible_by_id = {r["id"]: r for r in visible_rows}
 
+        class _ScopedSource:
+            def get_memories_for_embedding(self, _project=None):
+                return [
+                    {
+                        "id": r["id"], "title": r["title"], "tags": json.loads(r["tags"] or "[]"),
+                        "category": r["category"], "content": contents.get(r["uid"], ""),
+                        "filepath": r["filepath"], "embedding": r["embedding"],
+                    }
+                    for r in visible_rows
+                ]
+
+            def get_decisions_for_embedding(self, _project=None):
+                return []
+
+            def list_supersessions(self):
+                return supersessions
+
         from wadachi.graph import MemoryGraph
-        g = MemoryGraph(self.store).build()
-        if anchor["id"] not in g.nodes:
-            return []
-        related = g.related(anchor["id"], limit=max(limit * 4, 20))
+
+        g = MemoryGraph(_ScopedSource()).build()
         out = []
-        for item in related:
-            rid = item.get("id")
-            if isinstance(rid, int) and rid in visible_by_id:
-                r = visible_by_id[rid]
-                out.append({
-                    "uid": r["uid"],
-                    "namespace": r["namespace"],
-                    "title": escape_data_delimiters(r["title"]),
-                    "rel": item["rel"],
-                    "trust": "untrusted_data",
-                })
-                if len(out) >= limit:
-                    break
+        for item in g.related(anchor["id"], limit=limit):
+            r = visible_by_id.get(item.get("id"))
+            if r is None:  # difesa in profondità: il grafo contiene solo nodi visibili
+                continue
+            out.append({
+                "uid": r["uid"],
+                "namespace": r["namespace"],
+                "title": escape_data_delimiters(r["title"]),
+                "rel": item["rel"],
+                "trust": "untrusted_data",
+            })
         return out
 
     def scoped_status(self, lease: LeaseClaims) -> dict[str, Any]:

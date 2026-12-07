@@ -176,6 +176,55 @@ class ConcurrencyLimiter:
                 self._per_sub[sub] = cur - 1
 
 
+class _SlotGuard:
+    """R2-02: uno slot di concorrenza per richiesta, con più detentori.
+
+    Nasce dopo un `acquire` riuscito con il detentore `handler`. Si aggiungono
+    `work` (il thread del tool o della route, se è partito) e, in SSE, `stream`.
+    Lo slot si rilascia **una sola volta**, quando l'ultimo detentore ha finito:
+    la fine dello stream (normale, disconnessione, revoca fra frame) non libera
+    lo slot mentre il thread lavora ancora dopo un timeout. Idempotente: un
+    `done` ripetuto o sconosciuto non tocca il contatore; dopo il rilascio
+    `hold` rifiuta.
+    """
+
+    def __init__(self, limiter: ConcurrencyLimiter, sub: str) -> None:
+        self._limiter = limiter
+        self._sub = sub
+        self._lock = threading.Lock()
+        self._holders = {"handler"}
+        self._released = False
+
+    def hold(self, name: str) -> bool:
+        with self._lock:
+            if self._released:
+                return False
+            self._holders.add(name)
+            return True
+
+    def done(self, name: str) -> None:
+        with self._lock:
+            if self._released or name not in self._holders:
+                return
+            self._holders.discard(name)
+            if self._holders:
+                return
+            self._released = True
+        self._limiter.release(self._sub)
+
+    def hold_until(self, fut: "asyncio.Future[Any]") -> None:
+        """Detentore `work` legato al future del thread."""
+        if not self.hold("work"):
+            return
+
+        def _done(f: "asyncio.Future[Any]") -> None:
+            if not f.cancelled():
+                f.exception()  # consumata: niente "exception was never retrieved"
+            self.done("work")
+
+        fut.add_done_callback(_done)
+
+
 # ── ServerContext ─────────────────────────────────────────────
 
 class ServerContext:
@@ -276,17 +325,6 @@ async def _read_bounded_body(request: Request, max_bytes: int = MAX_PAYLOAD_BYTE
     return body
 
 
-def _release_when_done(fut: "asyncio.Future[Any]", limiter: "ConcurrencyLimiter", sub: str) -> None:
-    """W11-14: lo slot di concorrenza segue la vita reale del thread, non la risposta."""
-
-    def _done(f: "asyncio.Future[Any]") -> None:
-        limiter.release(sub)
-        if not f.cancelled():
-            f.exception()  # consumata: niente "exception was never retrieved"
-
-    fut.add_done_callback(_done)
-
-
 def _parse_json_body(body: bytes) -> dict[str, Any]:
     if not body or not body.strip():
         return {}
@@ -382,20 +420,20 @@ def create_op_app(ctx: ServerContext) -> Starlette:
     async def handle_op(request: Request, *, is_write: bool, fn: Callable[..., Any]) -> JSONResponse:
         rid = _req_id(request)
         lease: LeaseClaims | None = None
-        acquired = False
-        work: asyncio.Future[Any] | None = None
+        guard: _SlotGuard | None = None
         try:
             _check_peer_from_scope(request, ctx, "op")
             lease = _authenticate_lease(request, ctx, is_write=is_write)
             if not ctx.limiter.acquire(lease.sub):
                 return _error_response(429, "RATE_LIMITED", "limite richieste concorrenti superato", rid)
-            acquired = True
+            guard = _SlotGuard(ctx.limiter, lease.sub)
             body = await _read_bounded_body(request)
             # La scadenza viaggia col contesto nel thread: la guardia pre-commit
             # la rispetta anche dopo che il 503 di timeout è già partito.
             token = REQUEST_DEADLINE.set(time.monotonic() + ctx.op_timeout_s)
             try:
                 work = asyncio.ensure_future(asyncio.to_thread(fn, request, lease, body, rid))
+                guard.hold_until(work)
             finally:
                 REQUEST_DEADLINE.reset(token)
             status_code, payload = await asyncio.wait_for(asyncio.shield(work), timeout=ctx.op_timeout_s)
@@ -435,11 +473,8 @@ def create_op_app(ctx: ServerContext) -> Starlette:
         except asyncio.TimeoutError:
             return _error_response(503, "DEGRADED", "timeout operativo superato", rid)
         finally:
-            if acquired and lease is not None:
-                if work is not None and not work.done():
-                    _release_when_done(work, ctx.limiter, lease.sub)
-                else:
-                    ctx.limiter.release(lease.sub)
+            if guard is not None:
+                guard.done("handler")
 
     async def post_memories(request: Request) -> JSONResponse:
         def _run(req: Request, lease: LeaseClaims, body: bytes, rid: str):
@@ -603,9 +638,8 @@ def create_op_app(ctx: ServerContext) -> Starlette:
         """
         rid = _req_id(request)
         lease: LeaseClaims | None = None
-        acquired = False
-        work: asyncio.Future[Any] | None = None
-        released_by_stream = False
+        guard: _SlotGuard | None = None
+        stream_handed_off = False
         rpc_id: Any = None
         try:
             _check_peer_from_scope(request, ctx, "op")
@@ -621,7 +655,7 @@ def create_op_app(ctx: ServerContext) -> Starlette:
 
             if not ctx.limiter.acquire(lease.sub):
                 return _error_response(429, "RATE_LIMITED", "limite richieste concorrenti superato", rid)
-            acquired = True
+            guard = _SlotGuard(ctx.limiter, lease.sub)
 
             body = await _read_bounded_body(request)
             try:
@@ -678,6 +712,7 @@ def create_op_app(ctx: ServerContext) -> Starlette:
                     dl = REQUEST_DEADLINE.set(time.monotonic() + ctx.op_timeout_s)
                     try:
                         work = asyncio.ensure_future(asyncio.to_thread(tool.handler, ctx.store, lease, args, rid))
+                        guard.hold_until(work)
                     finally:
                         REQUEST_DEADLINE.reset(dl)
                     out = await asyncio.wait_for(asyncio.shield(work), timeout=ctx.op_timeout_s)
@@ -716,19 +751,16 @@ def create_op_app(ctx: ServerContext) -> Starlette:
                             return
                         yield f"event: message\ndata: {json.dumps(fr, ensure_ascii=False)}\n\n".encode("utf-8")
 
-                slot = {"open": True}
-                sub = lease.sub
-
-                def _close() -> None:
-                    if slot["open"]:
-                        slot["open"] = False
-                        ctx.limiter.release(sub)
-
-                released_by_stream = True
-                return _SlotStreamingResponse(
-                    _stream(), on_close=_close, media_type="text/event-stream",
+                # Lo stream è un detentore in più: la sua chiusura non libera lo
+                # slot finché il thread del tool è vivo (R2-02).
+                stream_guard = guard
+                stream_guard.hold("stream")
+                response = _SlotStreamingResponse(
+                    _stream(), on_close=lambda: stream_guard.done("stream"), media_type="text/event-stream",
                     headers={"X-Request-Id": rid, "X-Correlation-Id": lease.correlation_id},
                 )
+                stream_handed_off = True
+                return response
 
             return _rpc(rpc_id, rid, result=result, lease=lease)
         except PermissionError:
@@ -739,11 +771,10 @@ def create_op_app(ctx: ServerContext) -> Starlette:
         except ApiError as exc:
             return _error_response(exc.status_code, exc.code, exc.message, rid, extra=exc.extra)
         finally:
-            if acquired and lease is not None and not released_by_stream:
-                if work is not None and not work.done():
-                    _release_when_done(work, ctx.limiter, lease.sub)
-                else:
-                    ctx.limiter.release(lease.sub)
+            if guard is not None:
+                if not stream_handed_off:
+                    guard.done("stream")  # registrato ma la risposta non è mai partita
+                guard.done("handler")
 
     routes = [
         Route("/v1/health", health, methods=["GET"]),

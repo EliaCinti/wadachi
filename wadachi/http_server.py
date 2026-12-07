@@ -954,6 +954,22 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
         except ApiError as exc:
             return _error_response(exc.status_code, exc.code, exc.message, rid)
 
+    async def post_compact_tombstones(request: Request) -> JSONResponse:
+        rid = _req_id(request)
+        try:
+            body = await _read_bounded_body(request)
+            claims = _auth_admin_request(request, body, require_step_up=True)
+            res = ctx.store.admin_compact_tombstone_log(
+                actor=claims.sub, peer_uid_role="paios-supervisor", request_id=rid
+            )
+            return JSONResponse({"request_id": rid, "data": res})
+        except PermissionError:
+            return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
+        except AuthError as exc:
+            return _error_response(exc.status_code, exc.code, str(exc), rid)
+        except ApiError as exc:
+            return _error_response(exc.status_code, exc.code, exc.message, rid)
+
     async def post_retention(request: Request) -> JSONResponse:
         rid = _req_id(request)
         try:
@@ -985,6 +1001,7 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
         Route("/v1/admin/exports", post_exports, methods=["POST"]),
         Route("/v1/admin/promote", post_promote, methods=["POST"]),
         Route("/v1/admin/tombstones", get_tombstones, methods=["GET"]),
+        Route("/v1/admin/tombstones/compact", post_compact_tombstones, methods=["POST"]),
         Route("/v1/admin/tombstones/{uid}", delete_tombstone, methods=["DELETE"]),
         Route("/v1/admin/retention", post_retention, methods=["POST"]),
         Route("/v1/admin/memories/{uid}", admin_delete_memory, methods=["DELETE"]),

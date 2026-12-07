@@ -79,6 +79,7 @@ class ServerHarness:
         self.store = ServerStore(
             self.brain_dir,
             tombstone_log_path=self.tombstone_log,
+            tombstone_log_init=True,
             export_dir=self.export_dir,
         )
         self.ctx = ServerContext(

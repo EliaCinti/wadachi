@@ -26,7 +26,8 @@ import shutil
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -54,12 +55,32 @@ from wadachi.acl import (
 from wadachi.auth import AuthError, LeaseClaims
 from wadachi.mdio import parse_memory_file, render_memory_file
 from wadachi.search import _FASTEMBED_AVAILABLE, cosine_similarity, embed_text
+from wadachi.server_durability import (
+    IntegrityError,
+    TombstoneLog,
+    TombstoneLogError,
+    fsync_dir,
+    is_staging_temp_name,
+    resolve_inside,
+    sha256_file,
+    staging_dir,
+    staging_temp,
+    write_new_file_durable,
+)
 from wadachi.store import MemoryStore, _atomic_write_text, _posix_rel, _slugify
 from wadachi.uid import canonical_json, sha256_hex, uuid7
 
 IDEMPOTENCY_TTL_SECONDS = 86_400
 CONTEXT_PACK_TTL_SECONDS = 300
 GENESIS_HASH = "sha256:" + ("0" * 64)
+TOMBSTONE_MIN_RETENTION_DAYS = 100
+"""§7.4 / R63: retention massima dei backup (3 mesi) + margine."""
+
+
+@dataclass
+class _TxHooks:
+    before_commit: list = field(default_factory=list)
+    undo: list = field(default_factory=list)
 
 _VALID_SUPERVISOR_STATES = frozenset({"RUNNING", "PAUSED", "FROZEN", "EMERGENCY_STOP"})
 
@@ -109,20 +130,51 @@ class ServerStore:
         strict_broker: bool = True,
         heartbeat_timeout_s: int = 15,
         tombstone_log_path: str | Path | None = None,
+        tombstone_log_init: bool = False,
+        tombstone_min_retention_days: int | None = None,
         export_dir: str | Path | None = None,
         max_disk_bytes: int = 512 * 1024 * 1024,
     ):
         self.store = MemoryStore(str(brain_dir), create=True)
         self.brain_dir = self.store.brain_dir
         self.strict_broker = strict_broker
+        self.production = os.environ.get("WADACHI_ENV", "").strip().lower() == "production"
         self.heartbeat_timeout_s = max(1, min(60, int(heartbeat_timeout_s)))
         self.max_disk_bytes = max_disk_bytes
 
+        # §7.3 + ADR 0002: in strict mode il registro tombstone è esterno e
+        # configurato esplicitamente. Un default sotto il brain finirebbe nello
+        # snapshot e una nuova destinazione di restore non lo erediterebbe (W11-02).
         tlog = tombstone_log_path or os.environ.get("WADACHI_TOMBSTONE_LOG")
         if tlog:
             self.tombstone_log_path = Path(tlog)
+        elif strict_broker:
+            raise ValueError(
+                "WADACHI_TOMBSTONE_LOG obbligatorio in strict mode: il registro tombstone "
+                "vive fuori dal brain (contratto §7.3, ADR 0002)"
+            )
         else:
             self.tombstone_log_path = self.brain_dir / "logs" / "tombstones.jsonl"
+        if strict_broker:
+            real_brain = self.brain_dir.resolve()
+            real_log_parent = self.tombstone_log_path.parent.resolve()
+            if real_log_parent == real_brain or real_brain in real_log_parent.parents:
+                raise ValueError("il registro tombstone non può stare dentro il brain (§7.3)")
+        self._tlog = TombstoneLog(self.tombstone_log_path)
+        self._tombstone_log_init = bool(tombstone_log_init)
+
+        # §7.4: tombstone conservati almeno quanto la retention massima dei backup
+        # (R63: 3 mesi + margine). In produzione non si scende sotto il minimo.
+        env_ret = os.environ.get("WADACHI_TOMBSTONE_MIN_RETENTION_DAYS")
+        ret_days = tombstone_min_retention_days
+        if ret_days is None:
+            ret_days = int(env_ret) if env_ret else TOMBSTONE_MIN_RETENTION_DAYS
+        if ret_days < 0 or (self.production and ret_days < TOMBSTONE_MIN_RETENTION_DAYS):
+            raise ValueError(
+                f"retention minima dei tombstone non valida: {ret_days} giorni "
+                f"(produzione: almeno {TOMBSTONE_MIN_RETENTION_DAYS})"
+            )
+        self.tombstone_min_retention_days = int(ret_days)
 
         edir = export_dir or os.environ.get("WADACHI_EXPORT_DIR")
         self.export_dir = Path(edir) if edir else (self.brain_dir / "backups" / "admin-exports")
@@ -141,42 +193,364 @@ class ServerStore:
         self._context_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._packs: dict[str, tuple[float, dict[str, Any]]] = {}
 
-        # Crash recovery + bootstrap stato persistente
+        # Gate di integrità (ADR 0002, W11-02): chiuso a ogni avvio, si apre solo
+        # dopo recovery del journal, registro tombstone applicato e nessuna
+        # collisione di proiezione. Chiuso → piano operativo 503 anche con heartbeat.
+        self._gate_open = False
+        self._gate_reasons: list[str] = []
+
         self._recover_journal()
         self._bootstrap_state()
         self._sync_fts_if_needed()
+        self._run_integrity_gate()
 
-    # ── Bootstrap & Crash Recovery Journal (W22) ──────────────
+    # ── Transazioni con hook pre-commit (W11-01, W11-14) ──────
+
+    @contextmanager
+    def _write_tx(self):
+        """`BEGIN IMMEDIATE` con due liste di hook.
+
+        `before_commit`: eseguiti dopo il corpo e subito prima del COMMIT (guardia
+        lease/stato, append durevole del tombstone). Se uno solleva, rollback.
+        `undo`: registrati dagli hook già eseguiti; girano solo se il COMMIT non
+        avviene (es. evento `void` per un tombstone già accodato).
+        """
+        conn = self.store._conn()
+        conn.isolation_level = None
+        hooks = _TxHooks()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn, hooks
+            for fn in hooks.before_commit:
+                fn()
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            for fn in reversed(hooks.undo):
+                try:
+                    fn()
+                except Exception:
+                    # Senza `void` il tombstone resta: al riavvio la cancellazione
+                    # autorizzata viene completata (fail verso la cancellazione).
+                    pass
+            raise
+        finally:
+            conn.close()
+
+    # ── Proiezione Markdown, staging e journal (W11-03, W11-04, W22) ──
+
+    @staticmethod
+    def _render_projection(row: Any, content: str) -> str:
+        """Rende la proiezione Markdown dai campi canonici di SQLite (D1)."""
+        tags = row["tags"]
+        if isinstance(tags, str):
+            tags = json.loads(tags or "[]")
+        meta: dict[str, Any] = {
+            "title": row["title"], "project": row["project"], "namespace": row["namespace"],
+            "uid": row["uid"], "kind": row["kind"], "sensitivity": row["sensitivity"],
+            "status": row["status"], "origin": row["origin"], "source_trust": row["source_trust"],
+            "tags": tags, "category": row["category"],
+            "created": row["created_at"], "updated": row["updated_at"],
+        }
+        if row["disputes_uid"]:
+            meta["disputes"] = row["disputes_uid"]
+        return render_memory_file(meta, content)
+
+    def _stage_projection(self, rendered: str) -> tuple[str, Path, str]:
+        """Scrive i byte nello staging privato con fsync; ritorna (temp_name, path, sha256)."""
+        temp_name = f"{uuid7()}.tmp"
+        temp = staging_temp(self.brain_dir, temp_name)
+        data = rendered.encode("utf-8")
+        write_new_file_durable(temp, data, mode=0o600)
+        return temp_name, temp, sha256_hex(data)
+
+    def _journal_insert(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        op: str,
+        target_rel: str,
+        uid: str,
+        temp_name: str = "",
+        file_hash: str = "",
+    ) -> str:
+        """Riga di journal nella STESSA transazione dei dati: esiste solo se il commit avviene."""
+        tx_id = uuid7()
+        conn.execute(
+            "INSERT INTO write_journal (tx_id, op, target_path, temp_path, state, created_at, "
+            "target_rel, temp_name, uid, file_hash) VALUES (?, ?, '', '', 'committed', ?, ?, ?, ?, ?)",
+            (tx_id, op, _utcnow(), target_rel, temp_name, uid, file_hash),
+        )
+        return tx_id
+
+    def _finalize_journal_row(self, r: Any) -> None:
+        """Porta il disco allo stato del DB per una riga `committed`; solleva IntegrityError
+        se lo stato non è verificabile. Idempotente: usata a runtime e in recovery."""
+        op = r["op"]
+        target = resolve_inside(self.brain_dir, r["target_rel"])
+        temp: Path | None = staging_temp(self.brain_dir, r["temp_name"]) if r["temp_name"] else None
+        with self.store._conn() as conn:
+            row = conn.execute("SELECT * FROM memories WHERE uid = ?", (r["uid"],)).fetchone()
+            fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (r["uid"],)).fetchone()
+            shared = conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE filepath = ? AND uid != ?",
+                (r["target_rel"], r["uid"]),
+            ).fetchone()[0]
+
+        if op == "delete":
+            if row is not None:
+                raise IntegrityError(f"journal delete committed ma il record esiste ancora: {r['uid']}")
+            # Mai cancellare un file che appartiene ancora a un altro record (W11-03).
+            if shared == 0 and os.path.lexists(target):
+                target.unlink()
+                fsync_dir(target.parent)
+            self._purge_derived_files()
+        elif op in ("create", "patch", "promote"):
+            if row is None:
+                # L'oggetto è stato cancellato dopo: niente da proiettare.
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
+            else:
+                if _posix_rel(row["filepath"]) != r["target_rel"]:
+                    raise IntegrityError(f"journal e DB discordano sul percorso di {r['uid']}")
+                if fts is None or sha256_hex((fts["content"] or "").encode("utf-8")) != row["content_hash"]:
+                    raise IntegrityError(f"contenuto canonico non verificabile per {r['uid']}")
+                expected = self._render_projection(row, fts["content"]).encode("utf-8")
+                expected_hash = sha256_hex(expected)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                current = sha256_file(target)
+                if op == "create" and current is not None and current != expected_hash:
+                    # Mai sovrascrivere la proiezione di un altro record (W11-03).
+                    raise IntegrityError(f"collisione di proiezione su {r['target_rel']}")
+                if current == expected_hash:
+                    pass  # già allineato
+                elif temp is not None and sha256_file(temp) == expected_hash:
+                    os.replace(temp, target)
+                    fsync_dir(target.parent)
+                else:
+                    # Temporaneo mancante o superato: rigenera la proiezione dal DB canonico.
+                    _, regen, _ = self._stage_projection(expected.decode("utf-8"))
+                    os.replace(regen, target)
+                    fsync_dir(target.parent)
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
+                if sha256_file(target) != expected_hash:
+                    raise IntegrityError(f"proiezione non verificata dopo la finalizzazione: {r['uid']}")
+        else:
+            raise IntegrityError(f"operazione di journal sconosciuta: {op!r}")
+
+        with self.store._write() as conn:
+            conn.execute("UPDATE write_journal SET state = 'done' WHERE tx_id = ?", (r["tx_id"],))
+
+    def _finalize_or_close_gate(self, tx_id: str) -> None:
+        """Finalizzazione a runtime: se fallisce, il gate si chiude (fail-closed)."""
+        with self.store._conn() as conn:
+            r = conn.execute("SELECT * FROM write_journal WHERE tx_id = ?", (tx_id,)).fetchone()
+        try:
+            self._finalize_journal_row(r)
+        except (IntegrityError, OSError) as exc:
+            self._close_gate(f"finalizzazione journal {tx_id} fallita: {exc}")
+
+    # ── Bootstrap & Crash Recovery Journal (W22, W11-04) ──────
 
     def _recover_journal(self) -> None:
-        """Ripristina eventuali scritture file↔DB interrotte da un crash (W22)."""
-        with self.store._write() as conn:
+        """Riconcilia disco e DB dopo un arresto (W22, W11-04).
+
+        - Righe `committed`: finalizzate dopo aver verificato radice, identità e
+          byte; il temporaneo mancante si rigenera dal DB canonico.
+        - Righe legacy (percorsi assoluti di `ed9efe6`) o non verificabili: il
+          gate resta chiuso, nessun `done` per uno stato indeterminato.
+        - Staging: un temporaneo senza riga `committed` appartiene a una
+          transazione mai confermata e si rimuove.
+        """
+        with self.store._conn() as conn:
             rows = conn.execute(
-                "SELECT tx_id, op, target_path, temp_path, backup_path, state "
-                "FROM write_journal WHERE state NOT IN ('done', 'rolled_back')"
+                "SELECT * FROM write_journal WHERE state NOT IN ('done', 'rolled_back') ORDER BY tx_id"
             ).fetchall()
-            for r in rows:
-                target = Path(r["target_path"])
-                temp = Path(r["temp_path"]) if r["temp_path"] else None
-                backup = Path(r["backup_path"]) if r["backup_path"] else None
-                if r["state"] == "committed":
-                    # DB già committato: finalizza il rename/delete su disco
-                    if r["op"] == "delete":
-                        target.unlink(missing_ok=True)
-                    elif temp and temp.exists():
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        os.replace(temp, target)
-                    if backup and backup.exists():
-                        backup.unlink(missing_ok=True)
-                    final_state = "done"
-                else:
-                    # DB non committato: scarta temp e ripristina backup se presente
-                    if temp and temp.exists():
-                        temp.unlink(missing_ok=True)
-                    if backup and backup.exists() and not target.exists():
-                        os.replace(backup, target)
-                    final_state = "rolled_back"
-                conn.execute("UPDATE write_journal SET state = ? WHERE tx_id = ?", (final_state, r["tx_id"]))
+        live_temps: set[str] = set()
+        for r in rows:
+            if r["state"] != "committed" or not r["target_rel"]:
+                self._gate_reasons.append(
+                    f"journal {r['tx_id']} in formato legacy o stato {r['state']!r}: intervento admin"
+                )
+                if r["temp_name"]:
+                    live_temps.add(r["temp_name"])
+                continue
+            try:
+                self._finalize_journal_row(r)
+            except (IntegrityError, OSError) as exc:
+                self._gate_reasons.append(f"journal {r['tx_id']} non finalizzabile: {exc}")
+                if r["temp_name"]:
+                    live_temps.add(r["temp_name"])
+        sdir = staging_dir(self.brain_dir)
+        for f in sdir.iterdir():
+            if f.name in live_temps:
+                continue
+            if is_staging_temp_name(f.name) and f.is_file() and not f.is_symlink():
+                f.unlink(missing_ok=True)
+            else:
+                self._gate_reasons.append(f"file inatteso nello staging: {f.name}")
+        fsync_dir(sdir)
+
+    # ── Gate di integrità (W11-02, ADR 0002) ──────────────────
+
+    def _close_gate(self, reason: str) -> None:
+        with self._lock:
+            self._gate_open = False
+            if reason not in self._gate_reasons:
+                self._gate_reasons.append(reason)
+            self._context_cache.clear()
+            self._packs.clear()
+        try:
+            self._persist_gate()
+        except Exception:
+            pass
+
+    def _persist_gate(self) -> None:
+        now = _utcnow()
+        with self.store._write() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('integrity_gate', ?, ?)",
+                ("open" if self._gate_open else "closed", now),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('integrity_gate_reasons', ?, ?)",
+                (json.dumps(self._gate_reasons, ensure_ascii=False), now),
+            )
+
+    def integrity_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {"open": self._gate_open, "reasons": list(self._gate_reasons)}
+
+    def _run_integrity_gate(self) -> None:
+        """Sequenza §7.3 sul normale entry point: registro più recente → purga → collisioni."""
+        self._persist_gate()  # chiuso finché non è provato il contrario (persistente)
+        try:
+            self._load_and_apply_tombstone_log()
+        except TombstoneLogError as exc:
+            self._gate_reasons.append(str(exc))
+        except (IntegrityError, OSError, sqlite3.Error) as exc:
+            self._gate_reasons.append(f"applicazione registro tombstone fallita: {exc}")
+        with self.store._conn() as conn:
+            for c in conn.execute(
+                "SELECT filepath, COUNT(DISTINCT uid) AS n FROM memories "
+                "GROUP BY filepath HAVING COUNT(DISTINCT uid) > 1"
+            ).fetchall():
+                self._gate_reasons.append(
+                    f"collisione di proiezione: {c['n']} record condividono {c['filepath']} (W11-03)"
+                )
+        with self._lock:
+            self._gate_open = not self._gate_reasons
+        self._persist_gate()
+
+    def _load_and_apply_tombstone_log(self) -> int:
+        with self.store._conn() as conn:
+            st = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM system_state").fetchall()}
+            n_tomb = conn.execute("SELECT COUNT(*) FROM tombstones").fetchone()[0]
+        bound_id = st.get("tombstone_log_id", "")
+        if not self._tlog.exists():
+            if bound_id or n_tomb:
+                raise TombstoneLogError(
+                    f"registro tombstone mancante ({self.tombstone_log_path}) ma il brain è legato "
+                    f"a {bound_id or 'tombstone esistenti'}: restore senza registro autorevole"
+                )
+            if not self._tombstone_log_init:
+                raise TombstoneLogError(
+                    f"registro tombstone mancante ({self.tombstone_log_path}): al primo avvio "
+                    "serve l'inizializzazione esplicita (--init-tombstone-log)"
+                )
+            log_id = self._tlog.create()
+            with self.store._write() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('tombstone_log_id', ?, ?)",
+                    (log_id, _utcnow()),
+                )
+            return 0
+
+        log_id, events = self._tlog.read()
+        if bound_id and bound_id != log_id:
+            raise TombstoneLogError(
+                f"il registro tombstone {log_id} non è quello a cui il brain è legato ({bound_id})"
+            )
+        if not bound_id:
+            with self.store._write() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('tombstone_log_id', ?, ?)",
+                    (log_id, _utcnow()),
+                )
+        return self._apply_tombstone_events(events)
+
+    def _apply_tombstone_events(self, events: list[dict[str, Any]]) -> int:
+        voided = {e["event_id"] for e in events if e["type"] == "void"}
+        tombs = [e for e in events if e["type"] == "tombstone" and e["event_id"] not in voided]
+        logged_ids = {e["event_id"] for e in tombs}
+        with self.store._conn() as conn:
+            missing = [
+                r["uid"] for r in conn.execute(
+                    "SELECT uid, event_id FROM tombstones WHERE event_id != ''"
+                ).fetchall()
+                if r["event_id"] not in logged_ids
+            ]
+        if missing:
+            raise TombstoneLogError(
+                f"il registro tombstone non contiene {len(missing)} tombstone già confermati nel DB: "
+                "registro troncato o non autorevole"
+            )
+        purged = 0
+        with self._lock:
+            with self.store._write() as conn:
+                for t in tombs:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO tombstones (uid, namespace, deleted_at, reason_code, actor_role, event_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (t["uid"], t["namespace"], t["deleted_at"], t["reason_code"], t["actor_role"], t["event_id"]),
+                    )
+                    row = conn.execute("SELECT * FROM memories WHERE uid = ?", (t["uid"],)).fetchone()
+                    if row is not None:
+                        self._purge_uid_in_tx(conn, row)
+                        self._journal_insert(
+                            conn, op="delete", target_rel=_posix_rel(row["filepath"]), uid=row["uid"]
+                        )
+                        purged += 1
+            with self.store._conn() as conn:
+                pending = conn.execute(
+                    "SELECT * FROM write_journal WHERE state = 'committed' AND op = 'delete' ORDER BY tx_id"
+                ).fetchall()
+            for r in pending:
+                self._finalize_journal_row(r)
+            if purged:
+                self._purge_derived_files()
+            self._context_cache.clear()
+            self._packs.clear()
+            self._data_watermark += 1
+        return purged
+
+    def _purge_uid_in_tx(self, conn: sqlite3.Connection, row: Any) -> None:
+        """Propagazione §7.1, unica per DELETE ordinario e purga post-restore."""
+        mid, uid = row["id"], row["uid"]
+        conn.execute("DELETE FROM memories WHERE id = ?", (mid,))
+        conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+        conn.execute("DELETE FROM beliefs WHERE memory_id = ?", (mid,))
+        conn.execute("DELETE FROM memory_versions WHERE memory_id = ?", (mid,))
+        conn.execute("DELETE FROM feedback WHERE memory_uid = ?", (uid,))
+        conn.execute("DELETE FROM idempotency_records WHERE object_uid = ?", (uid,))
+        for ins in conn.execute("SELECT id, evidence_ids FROM insights").fetchall():
+            try:
+                ev = json.loads(ins["evidence_ids"] or "[]")
+            except json.JSONDecodeError:
+                ev = []
+            if mid in ev:
+                conn.execute("DELETE FROM insights WHERE id = ?", (ins["id"],))
+
+    def _purge_derived_files(self) -> None:
+        """Derivati su disco che possono contenere testo di qualunque record (§7.1)."""
+        (self.brain_dir / "logs" / "sleep-cache.json").unlink(missing_ok=True)
+        graphify_dir = self.brain_dir / "graphify-out"
+        if graphify_dir.is_dir() and not graphify_dir.is_symlink():
+            shutil.rmtree(graphify_dir)
 
     def _bootstrap_state(self) -> None:
         """Carica stato persistente e revoche da SQLite; se corrotto → EMERGENCY_STOP (§3.5)."""
@@ -385,6 +759,8 @@ class ServerStore:
         with self._lock:
             if self._system_state == "EMERGENCY_STOP":
                 return "EMERGENCY_STOP"
+            if not self._gate_open:
+                return "DEGRADED_INTEGRITY_GATE"
             if self.strict_broker:
                 if self._system_state == "DEGRADED_AWAITING_SUPERVISOR":
                     return "DEGRADED_AWAITING_SUPERVISOR"
@@ -401,7 +777,7 @@ class ServerStore:
             return "emergency_stop"
         if st == "FROZEN":
             return "frozen"
-        if st in ("DEGRADED_AWAITING_SUPERVISOR", "DEGRADED_NO_SUPERVISOR"):
+        if st.startswith("DEGRADED"):
             return "degraded"
         return "ok"
 
@@ -420,7 +796,7 @@ class ServerStore:
             st = self.current_effective_state(now_mono=now_mono)
             if st == "EMERGENCY_STOP":
                 raise ApiError(503, "EMERGENCY_STOP_ACTIVE", "sistema in EMERGENCY_STOP")
-            if st in ("DEGRADED_AWAITING_SUPERVISOR", "DEGRADED_NO_SUPERVISOR"):
+            if st.startswith("DEGRADED"):
                 raise ApiError(503, "DEGRADED", f"sistema degradato: {st}")
             if st == "FROZEN" and is_write:
                 raise ApiError(503, "FROZEN", "sistema in sola lettura (FROZEN)")
@@ -895,7 +1271,7 @@ class ServerStore:
             raise ApiError(400, "INVALID_PAYLOAD", "disputes_uid deve essere stringa")
 
         with self._lock:
-            with self.store._write() as conn:
+            with self._write_tx() as (conn, hooks):
                 cached = self._check_idempotency(
                     conn, effective_key=eff_key, body_digest=body_digest, lease=lease
                 )
@@ -907,27 +1283,25 @@ class ServerStore:
                 slug = _slugify(title) or "memory"
                 proj_dir = (self.brain_dir / "global") if project == "global" else (self.brain_dir / "projects" / project)
                 proj_dir.mkdir(parents=True, exist_ok=True)
-                target = proj_dir / f"{slug}-{uid[:8]}.md"
-                temp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-                fm_meta: dict[str, Any] = {
-                    "title": title, "project": project, "namespace": ns,
-                    "uid": uid, "kind": kind, "sensitivity": eff_sens,
-                    "status": eff_status, "origin": eff_origin,
-                    "source_trust": source_trust, "tags": tags,
-                    "category": category, "created": now, "updated": now,
-                }
-                if disputes_uid:
-                    fm_meta["disputes"] = disputes_uid
-                rendered = render_memory_file(fm_meta, content)
-                temp.write_text(rendered, encoding="utf-8")
+                # W11-03: l'UID intero nel nome (le prime 8 cifre di un UUIDv7 sono
+                # il timestamp e collidono a parità di titolo nello stesso istante).
+                target = proj_dir / f"{slug}-{uid}.md"
                 rel_path = target.relative_to(self.brain_dir).as_posix()
-                tx_id = uuid7()
-
-                conn.execute(
-                    "INSERT INTO write_journal (tx_id, op, target_path, temp_path, state, created_at) "
-                    "VALUES (?, 'create', ?, ?, 'prepared', ?)",
-                    (tx_id, str(target), str(temp), now),
+                if os.path.lexists(target):
+                    raise ApiError(503, "DEGRADED", "collisione di proiezione inattesa")
+                proj_fields = {
+                    "title": title, "project": project, "namespace": ns, "uid": uid,
+                    "kind": kind, "sensitivity": eff_sens, "status": eff_status,
+                    "origin": eff_origin, "source_trust": source_trust, "tags": tags,
+                    "category": category, "created_at": now, "updated_at": now,
+                    "disputes_uid": disputes_uid,
+                }
+                # W11-04: il temporaneo sta nello staging privato, con fsync; se il
+                # commit non avviene, all'avvio non ha una riga di journal e sparisce.
+                temp_name, temp, file_hash = self._stage_projection(
+                    self._render_projection(proj_fields, content)
                 )
+                hooks.undo.append(lambda: temp.unlink(missing_ok=True))
                 try:
                     conn.execute(
                         """INSERT INTO memories (
@@ -935,15 +1309,19 @@ class ServerStore:
                             created_at, updated_at, uid, namespace, kind, origin,
                             source_trust, source_ref, source_hash, sensitivity,
                             status, revision, quarantine, valid_from, valid_to,
-                            retention_until, owner, content_hash
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)""",
+                            retention_until, owner, content_hash, disputes_uid
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             title, slug, project, json.dumps(tags), category, rel_path,
                             now, now, uid, ns, kind, eff_origin, source_trust,
                             source_ref, source_hash, eff_sens, eff_status,
                             1 if quarantined else 0, valid_from, valid_to,
-                            retention_until, lease.sub, content_hash,
+                            retention_until, lease.sub, content_hash, disputes_uid,
                         ),
+                    )
+                    tx_id = self._journal_insert(
+                        conn, op="create", target_rel=rel_path, uid=uid,
+                        temp_name=temp_name, file_hash=file_hash,
                     )
                     conn.execute(
                         "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
@@ -987,16 +1365,12 @@ class ServerStore:
                         policy_version=lease.policy_version, result="allow", status_code=201,
                         correlation_id=lease.correlation_id, request_id=request_id,
                     )
-                    conn.execute("UPDATE write_journal SET state = 'committed' WHERE tx_id = ?", (tx_id,))
                 except BaseException:
                     temp.unlink(missing_ok=True)
                     raise
 
-            # Finalizza rename atomico dopo COMMIT (se crash prima, _recover_journal lo completa!)
-            os.replace(temp, target)
-            with self.store._write() as conn:
-                conn.execute("UPDATE write_journal SET state = 'done' WHERE tx_id = ?", (tx_id,))
-
+            # Dopo il COMMIT: proiezione verificata (se crash prima, la recovery la completa).
+            self._finalize_or_close_gate(tx_id)
             self._data_watermark += 1
             self._context_cache.clear()
             return 201, envelope
@@ -1110,7 +1484,7 @@ class ServerStore:
                 raise ApiError(400, "SECRET_DETECTED", "possibile segreto rilevato nel contenuto")
 
         with self._lock:
-            with self.store._write() as conn:
+            with self._write_tx() as (conn, hooks):
                 # Ordine §5.2: visibilità (404 anti-oracle) PRIMA di expected_revision (409)
                 row = self._fetch_visible_memory_row(conn, uid, lease, required_cap="write")
                 if row is None:
@@ -1167,73 +1541,56 @@ class ServerStore:
                 now = _utcnow()
                 new_rev = row["revision"] + 1
                 new_tags = payload.get("tags") if payload.get("tags") is not None else json.loads(row["tags"] or "[]")
-                fp = self.brain_dir / _posix_rel(row["filepath"])
-                old_raw = fp.read_text(encoding="utf-8") if fp.exists() else ""
-                eff_content = new_content if new_content is not None else parse_memory_file(old_raw).content
+                fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+                old_content = fts["content"] if fts is not None else ""
+                eff_content = new_content if new_content is not None else old_content
                 quarantined = bool(row["quarantine"]) or is_suspicious_poisoning(eff_content)
 
-                if new_content is not None and fp.exists():
+                if new_content is not None:
                     conn.execute(
                         "INSERT INTO memory_versions (memory_id, content, replaced_at) VALUES (?, ?, ?)",
-                        (row["id"], old_raw, now),
+                        (row["id"], self._render_projection(row, old_content), now),
                     )
 
-                temp = fp.with_name(f".{fp.name}.{os.getpid()}.tmp")
-                rendered = render_memory_file(
-                    {
-                        "title": row["title"], "project": row["project"],
-                        "namespace": row["namespace"], "uid": uid,
-                        "kind": row["kind"], "sensitivity": eff_sens,
-                        "status": row["status"], "origin": row["origin"],
-                        "source_trust": row["source_trust"], "tags": new_tags,
-                        "category": row["category"], "created": row["created_at"], "updated": now,
-                    },
-                    eff_content,
+                new_fields = dict(row)
+                new_fields.update(tags=new_tags, sensitivity=eff_sens, updated_at=now)
+                temp_name, temp, file_hash = self._stage_projection(
+                    self._render_projection(new_fields, eff_content)
                 )
-                temp.write_text(rendered, encoding="utf-8")
-                tx_id = uuid7()
-                try:
-                    conn.execute(
-                        "INSERT INTO write_journal (tx_id, op, target_path, temp_path, state, created_at) "
-                        "VALUES (?, 'patch', ?, ?, 'prepared', ?)",
-                        (tx_id, str(fp), str(temp), now),
-                    )
-                    conn.execute(
-                        """UPDATE memories
-                           SET tags = ?, sensitivity = ?, revision = ?, updated_at = ?,
-                               quarantine = ?, embedding = NULL, content_hash = ?,
-                               valid_from = COALESCE(?, valid_from),
-                               valid_to = COALESCE(?, valid_to)
-                           WHERE id = ?""",
-                        (
-                            json.dumps(new_tags), eff_sens, new_rev, now,
-                            1 if quarantined else 0, sha256_hex(eff_content.encode("utf-8")),
-                            payload.get("valid_from"), payload.get("valid_to"),
-                            row["id"],
-                        ),
-                    )
-                    conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
-                    conn.execute(
-                        "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
-                        (uid, row["title"], eff_content, " ".join(new_tags)),
-                    )
-                    self._append_audit_in_tx(
-                        conn,
-                        actor=lease.sub, peer_uid_role=peer_uid_role, lease_id=lease.jti,
-                        operation="PATCH /v1/memories/{uid}", object_uid=uid,
-                        namespaces=[row["namespace"]], policy_version=lease.policy_version,
-                        result="allow", status_code=200,
-                        correlation_id=lease.correlation_id, request_id=request_id,
-                    )
-                    conn.execute("UPDATE write_journal SET state = 'committed' WHERE tx_id = ?", (tx_id,))
-                except BaseException:
-                    temp.unlink(missing_ok=True)
-                    raise
+                hooks.undo.append(lambda: temp.unlink(missing_ok=True))
+                conn.execute(
+                    """UPDATE memories
+                       SET tags = ?, sensitivity = ?, revision = ?, updated_at = ?,
+                           quarantine = ?, embedding = NULL, content_hash = ?,
+                           valid_from = COALESCE(?, valid_from),
+                           valid_to = COALESCE(?, valid_to)
+                       WHERE id = ?""",
+                    (
+                        json.dumps(new_tags), eff_sens, new_rev, now,
+                        1 if quarantined else 0, sha256_hex(eff_content.encode("utf-8")),
+                        payload.get("valid_from"), payload.get("valid_to"),
+                        row["id"],
+                    ),
+                )
+                conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+                conn.execute(
+                    "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
+                    (uid, row["title"], eff_content, " ".join(new_tags)),
+                )
+                tx_id = self._journal_insert(
+                    conn, op="patch", target_rel=_posix_rel(row["filepath"]), uid=uid,
+                    temp_name=temp_name, file_hash=file_hash,
+                )
+                self._append_audit_in_tx(
+                    conn,
+                    actor=lease.sub, peer_uid_role=peer_uid_role, lease_id=lease.jti,
+                    operation="PATCH /v1/memories/{uid}", object_uid=uid,
+                    namespaces=[row["namespace"]], policy_version=lease.policy_version,
+                    result="allow", status_code=200,
+                    correlation_id=lease.correlation_id, request_id=request_id,
+                )
 
-            os.replace(temp, fp)
-            with self.store._write() as conn:
-                conn.execute("UPDATE write_journal SET state = 'done' WHERE tx_id = ?", (tx_id,))
-
+            self._finalize_or_close_gate(tx_id)
             self._data_watermark += 1
             self._context_cache.clear()
             return {
@@ -1257,7 +1614,7 @@ class ServerStore:
     ) -> dict[str, Any]:
         """DELETE /v1/memories/{uid}: propagazione completa + tombstone minimo + log esterno (§7)."""
         with self._lock:
-            with self.store._write() as conn:
+            with self._write_tx() as (conn, hooks):
                 if is_admin:
                     if conn.execute("SELECT 1 FROM tombstones WHERE uid = ?", (uid,)).fetchone():
                         raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
@@ -1296,27 +1653,6 @@ class ServerStore:
                         raise ApiError(403, "ACL_DENIED", "cancellazione vietata sul piano operativo")
 
                 now = _utcnow()
-                fp = self.brain_dir / _posix_rel(row["filepath"])
-                tx_id = uuid7()
-                conn.execute(
-                    "INSERT INTO write_journal (tx_id, op, target_path, state, created_at) "
-                    "VALUES (?, 'delete', ?, 'prepared', ?)",
-                    (tx_id, str(fp), now),
-                )
-
-                # Propagazione completa (§7.1)
-                mid = row["id"]
-                conn.execute("DELETE FROM memories WHERE id = ?", (mid,))
-                conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
-                conn.execute("DELETE FROM beliefs WHERE memory_id = ?", (mid,))
-                conn.execute("DELETE FROM memory_versions WHERE memory_id = ?", (mid,))
-                conn.execute("DELETE FROM feedback WHERE memory_uid = ?", (uid,))
-                # Rimuovi anche insights che citano mid
-                for ins in conn.execute("SELECT id, evidence_ids FROM insights").fetchall():
-                    ev = json.loads(ins["evidence_ids"] or "[]")
-                    if mid in ev:
-                        conn.execute("DELETE FROM insights WHERE id = ?", (ins["id"],))
-
                 actor_role = "admin" if is_admin else "agent"
                 # Tombstone minimo (§7.2): NESSUN contenuto, NESSUN hash del contenuto
                 tomb = {
@@ -1326,10 +1662,16 @@ class ServerStore:
                     "reason_code": reason_code,
                     "actor_role": actor_role,
                 }
+                event_id = f"tev_{uuid7()}"
+                # Propagazione completa (§7.1), stessa funzione della purga post-restore
+                self._purge_uid_in_tx(conn, row)
                 conn.execute(
-                    "INSERT OR REPLACE INTO tombstones (uid, namespace, deleted_at, reason_code, actor_role) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (uid, row["namespace"], now, reason_code, actor_role),
+                    "INSERT OR REPLACE INTO tombstones (uid, namespace, deleted_at, reason_code, actor_role, event_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (uid, row["namespace"], now, reason_code, actor_role, event_id),
+                )
+                tx_id = self._journal_insert(
+                    conn, op="delete", target_rel=_posix_rel(row["filepath"]), uid=uid
                 )
                 self._append_audit_in_tx(
                     conn,
@@ -1342,18 +1684,18 @@ class ServerStore:
                     correlation_id=lease.correlation_id if lease else "",
                     request_id=request_id,
                 )
-                conn.execute("UPDATE write_journal SET state = 'committed' WHERE tx_id = ?", (tx_id,))
+                # W11-01 / ADR 0002: il registro esterno è write-ahead. L'evento è
+                # durevole PRIMA del COMMIT; se il commit non avviene senza crash,
+                # un `void` lo annulla. Se il processo muore in mezzo, il gate
+                # all'avvio completa la cancellazione autorizzata.
+                hooks.before_commit.append(
+                    lambda: self._append_tombstone_event(
+                        {"type": "tombstone", "event_id": event_id, **tomb}, hooks
+                    )
+                )
 
-            # Post-commit: file, derivati su disco, cache RAM, registro tombstone esterno
-            fp.unlink(missing_ok=True)
-            (self.brain_dir / "logs" / "sleep-cache.json").unlink(missing_ok=True)
-            graphify_dir = self.brain_dir / "graphify-out"
-            if graphify_dir.is_dir():
-                shutil.rmtree(graphify_dir, ignore_errors=True)
-            self._append_external_tombstone(tomb)
-            with self.store._write() as conn:
-                conn.execute("UPDATE write_journal SET state = 'done' WHERE tx_id = ?", (tx_id,))
-
+            # Post-commit: file e derivati su disco (ripetibile dalla recovery)
+            self._finalize_or_close_gate(tx_id)
             self._data_watermark += 1
             self._context_cache.clear()
             self._packs.clear()
@@ -1364,52 +1706,25 @@ class ServerStore:
                 "data": {"uid": uid, "status": "deleted", "tombstone": tomb},
             }
 
-    def _append_external_tombstone(self, tomb: dict[str, Any]) -> None:
-        """§7.3: registro tombstone append-only fuori dallo snapshot."""
-        self.tombstone_log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.tombstone_log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(tomb, ensure_ascii=False, sort_keys=True) + "\n")
+    def _append_tombstone_event(self, event: dict[str, Any], hooks: "_TxHooks") -> None:
+        """Append durevole dell'evento prima del COMMIT; registra il `void` compensativo."""
+        try:
+            self._tlog.append(event)
+        except OSError as exc:
+            raise ApiError(503, "DEGRADED", "registro tombstone esterno non scrivibile") from exc
+        hooks.undo.append(lambda: self._tlog.append({"type": "void", "event_id": event["event_id"]}))
 
-    def apply_tombstone_log(self, log_path: str | Path | None = None) -> int:
-        """§7.3 (W09/W30): dopo un restore, purga ogni `uid` presente nel registro tombstone."""
-        path = Path(log_path) if log_path else self.tombstone_log_path
-        if not path.exists():
-            return 0
-        purged = 0
-        tombstones: list[dict[str, Any]] = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            tombstones.append(json.loads(line))
+    def apply_tombstone_log(self) -> int:
+        """§7.3 (W09/W30): rilegge il registro autorevole e purga ogni `uid` presente.
 
-        with self._lock:
-            with self.store._write() as conn:
-                for t in tombstones:
-                    uid = t["uid"]
-                    conn.execute(
-                        "INSERT OR IGNORE INTO tombstones (uid, namespace, deleted_at, reason_code, actor_role) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (uid, t["namespace"], t["deleted_at"], t["reason_code"], t["actor_role"]),
-                    )
-                    row = conn.execute(
-                        "SELECT id, filepath FROM memories WHERE uid = ?", (uid,)
-                    ).fetchone()
-                    if row is not None:
-                        mid = row["id"]
-                        fp = self.brain_dir / _posix_rel(row["filepath"])
-                        conn.execute("DELETE FROM memories WHERE id = ?", (mid,))
-                        conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
-                        conn.execute("DELETE FROM beliefs WHERE memory_id = ?", (mid,))
-                        conn.execute("DELETE FROM memory_versions WHERE memory_id = ?", (mid,))
-                        conn.execute("DELETE FROM feedback WHERE memory_uid = ?", (uid,))
-                        fp.unlink(missing_ok=True)
-                        purged += 1
-            (self.brain_dir / "logs" / "sleep-cache.json").unlink(missing_ok=True)
-            self._context_cache.clear()
-            self._packs.clear()
-            self._data_watermark += 1
-        return purged
+        Il normale avvio lo fa già dentro il gate di integrità; questa chiamata è
+        idempotente e utile all'admin dopo un restore a caldo.
+        """
+        try:
+            return self._load_and_apply_tombstone_log()
+        except IntegrityError as exc:
+            self._close_gate(str(exc))
+            raise
 
     # ── Pre-filtered Hybrid Search (§4.4, §5.2, W02, W23) ─────
 
@@ -2084,7 +2399,7 @@ class ServerStore:
         if target_sensitivity is not None and target_sensitivity not in VALID_SENSITIVITIES:
             raise ApiError(400, "INVALID_PAYLOAD", f"sensibilità non valida: {target_sensitivity!r}")
         with self._lock:
-            with self.store._write() as conn:
+            with self._write_tx() as (conn, hooks):
                 row = conn.execute("SELECT * FROM memories WHERE uid = ?", (uid,)).fetchone()
                 if row is None:
                     raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
@@ -2098,10 +2413,21 @@ class ServerStore:
                 new_sens = target_sensitivity or row["sensitivity"]
                 new_rev = row["revision"] + 1
                 now = _utcnow()
+                fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+                new_fields = dict(row)
+                new_fields.update(status=target_status, sensitivity=new_sens, updated_at=now)
+                temp_name, temp, file_hash = self._stage_projection(
+                    self._render_projection(new_fields, fts["content"] if fts else "")
+                )
+                hooks.undo.append(lambda: temp.unlink(missing_ok=True))
                 conn.execute(
                     "UPDATE memories SET status = ?, sensitivity = ?, quarantine = 0, "
                     "revision = ?, updated_at = ? WHERE id = ?",
                     (target_status, new_sens, new_rev, now, row["id"]),
+                )
+                tx_id = self._journal_insert(
+                    conn, op="promote", target_rel=_posix_rel(row["filepath"]), uid=uid,
+                    temp_name=temp_name, file_hash=file_hash,
                 )
                 self._append_audit_in_tx(
                     conn,
@@ -2110,17 +2436,20 @@ class ServerStore:
                     namespaces=[row["namespace"]], result="allow", status_code=200,
                     request_id=request_id,
                 )
-                fp = self.brain_dir / _posix_rel(row["filepath"])
-                if fp.exists():
-                    parsed = parse_memory_file(fp.read_text(encoding="utf-8"))
-                    meta = dict(parsed.meta)
-                    meta["status"] = target_status
-                    meta["sensitivity"] = new_sens
-                    meta["updated"] = now
-                    _atomic_write_text(fp, render_memory_file(meta, parsed.content))
+            self._finalize_or_close_gate(tx_id)
             self._data_watermark += 1
             self._context_cache.clear()
             return {"uid": uid, "status": target_status, "sensitivity": new_sens, "revision": new_rev}
+
+    def _tombstone_retention_elapsed(self, deleted_at: str, now: datetime | None = None) -> bool:
+        cur = now or datetime.now(timezone.utc)
+        try:
+            ts = datetime.fromisoformat(deleted_at.replace("Z", "+00:00"))
+        except ValueError:
+            return False  # data illeggibile: mai purgabile (fail-closed)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return cur - ts >= timedelta(days=self.tombstone_min_retention_days)
 
     def admin_purge_tombstone(
         self,
@@ -2130,12 +2459,22 @@ class ServerStore:
         peer_uid_role: str,
         request_id: str,
     ) -> dict[str, Any]:
-        """§7.4: purga amministrativa di un tombstone (richiede step_up)."""
+        """§7.4 (W11-15): purga admin (step_up) solo oltre la retention minima.
+
+        Ordine: prima il DB, poi la compattazione del registro esterno per quell'uid.
+        Un arresto in mezzo lascia il registro più completo del DB: al riavvio il
+        tombstone torna nel DB (errore nella direzione sicura).
+        """
         with self._lock:
-            with self.store._write() as conn:
+            with self._write_tx() as (conn, hooks):
                 row = conn.execute("SELECT * FROM tombstones WHERE uid = ?", (uid,)).fetchone()
                 if row is None:
                     raise ApiError(404, "NOT_FOUND", "tombstone non trovato")
+                if not self._tombstone_retention_elapsed(row["deleted_at"]):
+                    raise ApiError(
+                        409, "RETENTION_NOT_ELAPSED",
+                        f"tombstone conservato almeno {self.tombstone_min_retention_days} giorni (§7.4)",
+                    )
                 conn.execute("DELETE FROM tombstones WHERE uid = ?", (uid,))
                 self._append_audit_in_tx(
                     conn,
@@ -2144,7 +2483,45 @@ class ServerStore:
                     namespaces=[row["namespace"]], result="allow", status_code=200,
                     request_id=request_id,
                 )
-            return {"uid": uid, "status": "purged"}
+            removed = self._compact_tombstone_log(only_uids={uid})
+            return {"uid": uid, "status": "purged", "log_entries_removed": removed}
+
+    def _compact_tombstone_log(self, only_uids: set[str] | None = None) -> int:
+        """Riscrive il registro senza le voci già purgate dal DB e oltre la retention."""
+        log_id, events = self._tlog.read()
+        with self.store._conn() as conn:
+            live = {r["uid"] for r in conn.execute("SELECT uid FROM tombstones").fetchall()}
+        voided = {e["event_id"] for e in events if e["type"] == "void"}
+        keep: list[dict[str, Any]] = []
+        removed_ids: set[str] = set()
+        for e in events:
+            if e["type"] != "tombstone":
+                continue
+            drop = (
+                (only_uids is None or e["uid"] in only_uids)
+                and (e["uid"] not in live or e["event_id"] in voided)
+                and self._tombstone_retention_elapsed(e["deleted_at"])
+            )
+            if drop:
+                removed_ids.add(e["event_id"])
+            else:
+                keep.append(e)
+        kept_ids = {e["event_id"] for e in keep}
+        keep += [e for e in events if e["type"] == "void" and e["event_id"] in kept_ids]
+        if removed_ids:
+            self._tlog.rewrite(log_id, keep)
+        return len(removed_ids)
+
+    def admin_compact_tombstone_log(self, *, actor: str, peer_uid_role: str, request_id: str) -> dict[str, Any]:
+        """§7.4: compattazione coordinata del registro esterno (admin + step_up)."""
+        with self._lock:
+            removed = self._compact_tombstone_log()
+            self.record_audit(
+                actor=actor, peer_uid_role=peer_uid_role,
+                operation="POST /v1/admin/tombstones/compact",
+                result="allow", status_code=200, request_id=request_id,
+            )
+            return {"removed": removed}
 
     def admin_run_retention(
         self,

@@ -348,9 +348,11 @@ def test_delete_propagation_tombstone_minimal_and_restore_no_resurrection(tmp_pa
     # T2: Restore dello snapshot T0 in una nuova directory + applicazione registro tombstone esterno!
     restored_dir = tmp_path / "brain_restored"
     restore_brain(archive_t0, restored_dir, force=True)
+    # W11-02: il normale avvio applica il registro dentro il gate di integrità;
+    # la chiamata esplicita resta idempotente (nulla da purgare una seconda volta).
     restored_store = ServerStore(restored_dir, tombstone_log_path=h.tombstone_log, export_dir=h.export_dir)
-    purged = restored_store.apply_tombstone_log()
-    assert purged == 1
+    assert restored_store.integrity_status()["open"] is True
+    assert restored_store.apply_tombstone_log() == 0
 
     # Verifica assenza totale dal DB, file, FTS, ricerca e cache!
     restored_store.apply_heartbeat(
@@ -368,8 +370,10 @@ def test_delete_propagation_tombstone_minimal_and_restore_no_resurrection(tmp_pa
     # Admin tombstone purge (DELETE /v1/admin/tombstones/{uid}) richiede step_up!
     tok_p_no = h.make_admin_token(method="DELETE", path=f"/v1/admin/tombstones/{uid}", body=b"", step_up=False)
     assert ad.delete(f"/v1/admin/tombstones/{uid}", headers={"Authorization": f"Bearer {tok_p_no}"}).status_code == 403
+    # W11-15: con step_up ma prima della retention minima → 409 (vedi test_server_durability)
     tok_p_ok = h.make_admin_token(method="DELETE", path=f"/v1/admin/tombstones/{uid}", body=b"", step_up=True)
-    assert ad.delete(f"/v1/admin/tombstones/{uid}", headers={"Authorization": f"Bearer {tok_p_ok}"}).status_code == 200
+    r_p = ad.delete(f"/v1/admin/tombstones/{uid}", headers={"Authorization": f"Bearer {tok_p_ok}"})
+    assert r_p.status_code == 409 and r_p.json()["error"]["code"] == "RETENTION_NOT_ELAPSED"
 
 
 def test_admin_retention_expires_proposed_and_prunes_versions(tmp_path):
@@ -410,50 +414,6 @@ def test_admin_retention_expires_proposed_and_prunes_versions(tmp_path):
 
 
 # ── W22 Crash Recovery via `write_journal` ────────────────────
-
-def test_write_journal_crash_recovery_prepared_and_committed(tmp_path):
-    """W22: riavvio dopo crash con journal `prepared` (rollback .tmp) e `committed` (roll-forward os.replace)."""
-    h = ServerHarness(tmp_path)
-    proj_dir = h.brain_dir / "projects" / "alpha"
-    proj_dir.mkdir(parents=True, exist_ok=True)
-
-    # Caso 1: `prepared` (crash prima del commit SQLite) → temp orfano va rimosso, target NON creato
-    prep_tmp = proj_dir / ".orphan.tmp"
-    prep_target = proj_dir / "orphan.md"
-    prep_tmp.write_text("incomplete", encoding="utf-8")
-
-    # Caso 2: `committed` (crash dopo commit SQLite, prima di os.replace) → temp promosso a target
-    comm_tmp = proj_dir / ".committed.tmp"
-    comm_target = proj_dir / "committed.md"
-    comm_tmp.write_text("---\ntitle: Committed\n---\nbody\n", encoding="utf-8")
-
-    # Caso 3: `committed` con op='delete' (crash dopo commit delete, prima di unlink) → target rimosso
-    del_target = proj_dir / "stale-deleted.md"
-    del_target.write_text("must disappear", encoding="utf-8")
-
-    with h.store.store._write() as conn:
-        conn.execute(
-            "INSERT INTO write_journal (tx_id, op, target_path, temp_path, state, created_at) VALUES (?, 'create', ?, ?, 'prepared', '2026-12-06T00:00:00Z')",
-            ("tx-prep", str(prep_target), str(prep_tmp)),
-        )
-        conn.execute(
-            "INSERT INTO write_journal (tx_id, op, target_path, temp_path, state, created_at) VALUES (?, 'create', ?, ?, 'committed', '2026-12-06T00:00:00Z')",
-            ("tx-comm", str(comm_target), str(comm_tmp)),
-        )
-        conn.execute(
-            "INSERT INTO write_journal (tx_id, op, target_path, temp_path, state, created_at) VALUES (?, 'delete', ?, '', 'committed', '2026-12-06T00:00:00Z')",
-            ("tx-del", str(del_target)),
-        )
-
-    # Riavvio di ServerStore → esegue _recover_journal() automaticamente
-    recovered = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log, export_dir=h.export_dir)
-    assert not prep_tmp.exists() and not prep_target.exists()
-    assert not comm_tmp.exists() and comm_target.is_file()
-    assert "Committed" in comm_target.read_text(encoding="utf-8")
-    assert not del_target.exists()
-
-    with recovered.store._conn() as conn:
-        states = dict(conn.execute("SELECT tx_id, state FROM write_journal").fetchall())
-    assert states["tx-prep"] == "rolled_back"
-    assert states["tx-comm"] == "done"
-    assert states["tx-del"] == "done"
+# Il test a righe di journal costruite a mano è stato sostituito (W11-04) dagli
+# arresti reali in processo figlio di tests/test_server_durability.py: una riga
+# legacy o non verificabile ora tiene chiuso il gate invece di finire in `done`.

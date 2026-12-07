@@ -287,6 +287,11 @@ def main() -> int:
         default=(int(os.environ["WADACHI_ADMIN_UID"]) if os.environ.get("WADACHI_ADMIN_UID") else None),
         help="UID ammesso su admin socket (default: $WADACHI_ADMIN_UID)",
     )
+    p_srv.add_argument("--tombstone-log", default=None,
+                       help="registro tombstone esterno, fuori dal brain (default: $WADACHI_TOMBSTONE_LOG)")
+    p_srv.add_argument("--init-tombstone-log", action="store_true",
+                       help="solo al primo avvio: crea il registro tombstone se manca "
+                            "(rifiutato se il brain è già legato a un registro)")
     p_srv.add_argument("--dev-tcp", default=None, help="solo dev sintetico: 127.0.0.1:<op_port>")
     p_srv.add_argument("--dev-admin-tcp", default=None, help="solo dev sintetico: 127.0.0.1:<admin_port>")
 
@@ -297,47 +302,8 @@ def main() -> int:
         return run_stdio_adapter(args.remote)
 
     if args.command == "serve":
-        import asyncio
-        from wadachi.auth import Ed25519Keyring
-        from wadachi.http_server import ServerContext, run_dual_server
-        from wadachi.server_store import ServerStore
-
-        brain = args.brain_dir or os.environ.get("BRAIN_DIR") or _default_brain_dir()
-        if not args.broker_keyring or not args.sovereign_keyring:
-            print("  ✗ --broker-keyring e --sovereign-keyring sono obbligatori in Server Mode", file=sys.stderr)
-            return 1
-        is_prod = os.environ.get("WADACHI_ENV", "").strip().lower() == "production"
-        strict = True if is_prod else (os.environ.get("WADACHI_STRICT_BROKER", "1") != "0")
-        if is_prod and (args.op_uid is None or args.admin_uid is None):
-            print("  ✗ in produzione --op-uid e --admin-uid sono obbligatori (fail-closed §2.1)", file=sys.stderr)
-            return 1
-        sstore = ServerStore(brain, strict_broker=strict)
-        try:
-            bk = Ed25519Keyring.from_file(args.broker_keyring)
-            sk = Ed25519Keyring.from_file(args.sovereign_keyring)
-        except Exception as exc:
-            sstore.force_emergency_stop_on_keyring_error()
-            print(f"  ✗ errore keyring (fail-closed EMERGENCY_STOP): {exc}", file=sys.stderr)
-            return 1
-        ctx = ServerContext(
-            sstore,
-            broker_keyring=bk,
-            sovereign_keyring=sk,
-            broker_keyring_path=Path(args.broker_keyring),
-            sovereign_keyring_path=Path(args.sovereign_keyring),
-            allowed_op_uid=args.op_uid,
-            allowed_admin_uid=args.admin_uid,
-        )
-        asyncio.run(
-            run_dual_server(
-                ctx,
-                op_socket=args.op_socket,
-                admin_socket=args.admin_socket,
-                dev_tcp=args.dev_tcp,
-                dev_admin_tcp=args.dev_admin_tcp,
-            )
-        )
-        return 0
+        from wadachi.serve_entry import serve_main
+        return serve_main(args, default_brain=_default_brain_dir())
 
     if args.command == "init":
         return cmd_init(args)

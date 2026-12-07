@@ -49,6 +49,7 @@ from wadachi.auth import (
     Ed25519Keyring,
     KeyringError,
     LeaseClaims,
+    extract_signed_command,
     parse_and_validate_lease,
     verify_admin_jws,
     verify_emergency_stop_jws,
@@ -58,7 +59,7 @@ from wadachi.auth import (
     verify_revocation_jws,
 )
 from wadachi.server_store import ApiError, ServerStore
-from wadachi.uid import canonical_body_sha256, uuid7
+from wadachi.uid import canonical_body_sha256, canonical_json, uuid7
 
 MAX_PAYLOAD_BYTES = 64 * 1024
 MAX_CONCURRENT_TOTAL = 16
@@ -273,6 +274,15 @@ def _parse_json_body(body: bytes) -> dict[str, Any]:
     return obj
 
 
+def _bind_body_to_command(body: bytes, command: dict[str, Any]) -> None:
+    """W11-05: il body non porta parametri propri. Vuoto, oppure identico al comando firmato."""
+    if not body or not body.strip():
+        return
+    data = _parse_json_body(body)
+    if canonical_json(data) != canonical_json(command):
+        raise ApiError(400, "INVALID_PAYLOAD", "il body non coincide con il comando firmato")
+
+
 def _error_response(
     status_code: int,
     code: str,
@@ -309,13 +319,17 @@ def _authenticate_lease(
 ) -> LeaseClaims:
     token = _extract_bearer(request)
     lease = parse_and_validate_lease(token, ctx.broker_keyring)
-    # Passo 10 (§3.2): X-Policy-Version, se presente, DEVE coincidere con claim policy_version
+    # Passi 7–9 (§3.2): epoch, revoche, stato di sistema
+    ctx.store.check_operational_access(lease, is_write=is_write)
+    _check_policy_header(request, lease)
+    return lease
+
+
+def _check_policy_header(request: Request, lease: LeaseClaims) -> None:
+    """Passo 10 (§3.2), sempre dopo i passi 7–9 (W11-16)."""
     hdr_pol = request.headers.get("x-policy-version")
     if hdr_pol is not None and hdr_pol != lease.policy_version:
         raise ApiError(400, "INVALID_PAYLOAD", "X-Policy-Version non coincide con il token")
-    # Passi 7–9 (§3.2): stato di sistema, epoch, revoche
-    ctx.store.check_operational_access(lease, is_write=is_write)
-    return lease
 
 
 def _recheck_before_return(ctx: ServerContext, lease: LeaseClaims, *, is_write: bool) -> None:
@@ -499,10 +513,12 @@ def create_op_app(ctx: ServerContext) -> Starlette:
             _check_peer_from_scope(request, ctx, "op")
             token = _extract_bearer(request)
             claims = verify_revocation_jws(token, ctx.broker_keyring, plane="op")
+            command = extract_signed_command(claims, "revocation")
             body = await _read_bounded_body(request)
-            data = _parse_json_body(body)
-            res = ctx.store.apply_revocations(
-                data, actor=str(claims.get("sub") or "paios-broker"),
+            _bind_body_to_command(body, command)
+            res = await asyncio.to_thread(
+                ctx.store.apply_revocations,
+                command, actor=str(claims.get("sub") or "paios-broker"),
                 peer_uid_role="paios-broker", request_id=rid,
             )
             return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
@@ -524,9 +540,9 @@ def create_op_app(ctx: ServerContext) -> Starlette:
             # Autenticazione PRIMA del parsing body (§3.4 + §5.2): Mcp-Session-Id non basta mai
             token = _extract_bearer(request)
             lease = parse_and_validate_lease(token, ctx.broker_keyring)
-            hdr_pol = request.headers.get("x-policy-version")
-            if hdr_pol is not None and hdr_pol != lease.policy_version:
-                raise ApiError(400, "INVALID_PAYLOAD", "X-Policy-Version non coincide con il token")
+            # Passi 7–9 prima del passo 10, anche su /mcp (W11-16)
+            ctx.store.check_operational_access(lease, is_write=False)
+            _check_policy_header(request, lease)
 
             if not ctx.limiter.acquire(lease.sub):
                 return _error_response(429, "RATE_LIMITED", "limite richieste concorrenti superato", rid)
@@ -742,10 +758,12 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
             _check_peer_from_scope(request, ctx, "admin")
             token = _extract_bearer(request)
             claims = verify_heartbeat_jws(token, ctx.sovereign_keyring)
+            command = extract_signed_command(claims, "heartbeat")
             body = await _read_bounded_body(request)
-            data = _parse_json_body(body)
-            res = ctx.store.apply_heartbeat(
-                data, actor=str(claims.get("sub") or "paios-supervisor"),
+            _bind_body_to_command(body, command)
+            res = await asyncio.to_thread(
+                ctx.store.apply_heartbeat,
+                command, actor=str(claims.get("sub") or "paios-supervisor"),
                 peer_uid_role="paios-supervisor", request_id=rid,
             )
             return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
@@ -762,10 +780,12 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
             _check_peer_from_scope(request, ctx, "admin")
             token = _extract_bearer(request)
             claims = verify_revocation_jws(token, ctx.sovereign_keyring, plane="admin")
+            command = extract_signed_command(claims, "revocation")
             body = await _read_bounded_body(request)
-            data = _parse_json_body(body)
-            res = ctx.store.apply_revocations(
-                data, actor=str(claims.get("sub") or "paios-supervisor"),
+            _bind_body_to_command(body, command)
+            res = await asyncio.to_thread(
+                ctx.store.apply_revocations,
+                command, actor=str(claims.get("sub") or "paios-supervisor"),
                 peer_uid_role="paios-supervisor", request_id=rid,
             )
             return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
@@ -782,10 +802,12 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
             _check_peer_from_scope(request, ctx, "admin")
             token = _extract_bearer(request)
             claims = verify_emergency_stop_jws(token, ctx.sovereign_keyring)
+            command = extract_signed_command(claims, "emergency_stop")
             body = await _read_bounded_body(request)
-            data = _parse_json_body(body)
-            res = ctx.store.trigger_emergency_stop(
-                data, actor=str(claims.get("sub") or "paios-sovereign"),
+            _bind_body_to_command(body, command)
+            res = await asyncio.to_thread(
+                ctx.store.trigger_emergency_stop,
+                command, actor=str(claims.get("sub") or "paios-sovereign"),
                 peer_uid_role="paios-supervisor", request_id=rid,
             )
             return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
@@ -802,15 +824,12 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
             _check_peer_from_scope(request, ctx, "admin")
             token = _extract_bearer(request)
             claims = verify_resume_jws(token, ctx.sovereign_keyring)
+            command = extract_signed_command(claims, "resume")
             body = await _read_bounded_body(request)
-            data = _parse_json_body(body)
-            # Verifica coerenza tra body e claim firmati
-            for k in ("stop_id", "nonce"):
-                if k in data and data[k] != claims.get(k):
-                    raise ApiError(400, "INVALID_PAYLOAD", f"mismatch body/token per {k}")
-            merged = {**data, "stop_id": claims["stop_id"], "nonce": claims["nonce"]}
-            res = ctx.store.resume_from_emergency_stop(
-                merged, actor=str(claims.get("approved_by") or "owner"),
+            _bind_body_to_command(body, command)
+            res = await asyncio.to_thread(
+                ctx.store.resume_from_emergency_stop,
+                command, actor=str(claims.get("approved_by") or "owner"),
                 peer_uid_role="paios-supervisor", request_id=rid,
             )
             return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})

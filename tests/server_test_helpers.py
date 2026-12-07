@@ -159,25 +159,39 @@ class ServerHarness:
         }
         return (key or self.broker_key).sign(payload, typ=typ, extra_headers=extra_headers)
 
-    def make_revocation_token(self, *, plane: str = "op", key: KeyPair | None = None) -> str:
+    # W11-05: il comando del piano di controllo sta nei claim firmati.
+    # Il body, se presente, deve coincidere canonicamente con `command`.
+
+    def make_revocation_token(
+        self, *, plane: str = "op", key: KeyPair | None = None, command: dict[str, Any] | None = None
+    ) -> str:
         now = int(time.time())
         k = key or (self.broker_key if plane == "op" else self.sovereign_key)
         iss = "paios-broker" if plane == "op" else "paios-sovereign"
         aud = "wadachi-v1" if plane == "op" else "wadachi-admin"
         return k.sign(
-            {"iss": iss, "aud": aud, "sub": iss, "iat": now, "nbf": now, "exp": now + 60},
+            {"iss": iss, "aud": aud, "sub": iss, "iat": now, "nbf": now, "exp": now + 60, **(command or {})},
             typ="paios-revocation+jwt",
         )
 
-    def make_heartbeat_token(self, *, key: KeyPair | None = None) -> str:
+    def make_heartbeat_token(
+        self, *, key: KeyPair | None = None, command: dict[str, Any] | None = None
+    ) -> str:
         now = int(time.time())
         return (key or self.sovereign_key).sign(
-            {"iss": "paios-sovereign", "aud": "wadachi-admin", "sub": "paios-supervisor", "iat": now, "nbf": now, "exp": now + 60},
+            {
+                "iss": "paios-sovereign", "aud": "wadachi-admin", "sub": "paios-supervisor",
+                "iat": now, "nbf": now, "exp": now + 60, **(command or {}),
+            },
             typ="paios-heartbeat+jwt",
         )
 
     def make_emergency_stop_token(
-        self, *, exp_offset: int = 60, key: KeyPair | None = None
+        self,
+        *,
+        exp_offset: int = 60,
+        key: KeyPair | None = None,
+        command: dict[str, Any] | None = None,
     ) -> str:
         now = int(time.time())
         return (key or self.sovereign_key).sign(
@@ -187,6 +201,7 @@ class ServerHarness:
                 "sub": "paios-sovereign",
                 "iat": now - 10,
                 "exp": now + exp_offset,
+                **(command or {}),
             },
             typ="paios-emergency-stop+jwt",
         )

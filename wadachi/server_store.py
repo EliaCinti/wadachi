@@ -179,7 +179,15 @@ class ServerStore:
         edir = export_dir or os.environ.get("WADACHI_EXPORT_DIR")
         self.export_dir = Path(edir) if edir else (self.brain_dir / "backups" / "admin-exports")
 
+        # Tre lock con ruoli distinti (W11-14):
+        #  - `_lock`: serializza gli scrittori di dati (lunghi: I/O, staging, journal);
+        #  - `_state_lock`: stato in RAM (revoche, epoch, stato, gate), mai tenuto durante I/O;
+        #  - `_control_lock`: serializza i comandi del piano di controllo fra loro.
+        # Revoche e STOP non aspettano mai uno scrittore lento: entrano in RAM
+        # subito, e la guardia pre-commit dello scrittore le vede.
         self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._control_lock = threading.Lock()
         self._revoked_leases_ram: dict[str, int] = {}
         self._revoked_principals_ram: dict[str, tuple[int, int]] = {}
         self._revoked_tasks_ram: dict[str, tuple[int, int]] = {}
@@ -398,7 +406,7 @@ class ServerStore:
     # ── Gate di integrità (W11-02, ADR 0002) ──────────────────
 
     def _close_gate(self, reason: str) -> None:
-        with self._lock:
+        with self._state_lock:
             self._gate_open = False
             if reason not in self._gate_reasons:
                 self._gate_reasons.append(reason)
@@ -422,7 +430,7 @@ class ServerStore:
             )
 
     def integrity_status(self) -> dict[str, Any]:
-        with self._lock:
+        with self._state_lock:
             return {"open": self._gate_open, "reasons": list(self._gate_reasons)}
 
     def _run_integrity_gate(self) -> None:
@@ -442,7 +450,7 @@ class ServerStore:
                 self._gate_reasons.append(
                     f"collisione di proiezione: {c['n']} record condividono {c['filepath']} (W11-03)"
                 )
-        with self._lock:
+        with self._state_lock:
             self._gate_open = not self._gate_reasons
         self._persist_gate()
 
@@ -595,8 +603,11 @@ class ServerStore:
             self._force_emergency_stop_corrupt()
 
     def _force_emergency_stop_corrupt(self) -> None:
-        self._system_state = "EMERGENCY_STOP"
-        self._stop_id = self._stop_id or f"corrupt-{uuid7()}"
+        with self._state_lock:
+            self._system_state = "EMERGENCY_STOP"
+            self._stop_id = self._stop_id or f"corrupt-{uuid7()}"
+        self._context_cache.clear()
+        self._packs.clear()
         try:
             with self.store._write() as conn:
                 now = _utcnow()
@@ -613,8 +624,7 @@ class ServerStore:
 
     def force_emergency_stop_on_keyring_error(self) -> None:
         """§3.5: errore nel caricamento keyring → EMERGENCY_STOP."""
-        with self._lock:
-            self._force_emergency_stop_corrupt()
+        self._force_emergency_stop_corrupt()
 
     def _sync_fts_if_needed(self) -> None:
         """Popola `memories_fts` se vuota ma esistono memorie (post-migrazione v4)."""
@@ -756,7 +766,7 @@ class ServerStore:
     # ── Stato di sistema, Heartbeat, Revoche, Kill-Switch (§3.3–3.6) ──
 
     def current_effective_state(self, now_mono: float | None = None) -> str:
-        with self._lock:
+        with self._state_lock:
             if self._system_state == "EMERGENCY_STOP":
                 return "EMERGENCY_STOP"
             if not self._gate_open:
@@ -791,7 +801,7 @@ class ServerStore:
     ) -> None:
         """Passi 7–9 di §3.2 + doppio controllo pre-ritorno §3.4 (`W03`, `W25`)."""
         ts = time.time() if now is None else float(now)
-        with self._lock:
+        with self._state_lock:
             # 1. Stato di sistema (verifica prima o insieme alla revoca)
             st = self.current_effective_state(now_mono=now_mono)
             if st == "EMERGENCY_STOP":
@@ -819,6 +829,69 @@ class ServerStore:
             if t_rev is not None and lease.iat <= t_rev[0]:
                 raise AuthError("LEASE_REVOKED", "task revocato", 401)
 
+    # ── Piano di controllo (W11-05/06/07/14) ──────────────────
+    #
+    # Il comando arriva già estratto dai claim firmati (auth.extract_signed_command).
+    # Regola comune: ciò che restringe entra in RAM per primo, sotto `_state_lock`,
+    # e vale subito per ogni richiesta e per la guardia pre-commit degli
+    # scrittori; il 200 arriva solo dopo il COMMIT. Ciò che allenta (resume,
+    # heartbeat che riapre il piano) entra in RAM solo dopo il COMMIT.
+
+    @staticmethod
+    def _parse_instant(value: Any, field: str) -> int:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+        if isinstance(value, str) and value:
+            try:
+                return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                pass
+        raise ApiError(400, "INVALID_PAYLOAD", f"{field} non è un istante valido")
+
+    @staticmethod
+    def _upsert_revocation(conn: sqlite3.Connection, kind: str, target: str, rev_at: int, exp_at: int, reason: str) -> None:
+        """W11-06: fusione monotona su disco, identica a quella in RAM.
+
+        Consegne duplicate o fuori ordine non possono mai indebolire una
+        revoca: cutoff e scadenza restano il massimo visto.
+        """
+        conn.execute(
+            "INSERT INTO revoked_leases (kind, target, revoked_at, expires_at, reason) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(kind, target) DO UPDATE SET "
+            "revoked_at = MAX(revoked_leases.revoked_at, excluded.revoked_at), "
+            "expires_at = MAX(revoked_leases.expires_at, excluded.expires_at), "
+            "reason = CASE WHEN excluded.revoked_at >= revoked_leases.revoked_at "
+            "THEN excluded.reason ELSE revoked_leases.reason END",
+            (kind, target, rev_at, exp_at, reason),
+        )
+
+    @staticmethod
+    def _persist_epoch_monotone(conn: sqlite3.Connection, epoch: int, now_iso: str) -> int:
+        row = conn.execute("SELECT value FROM system_state WHERE key = 'min_valid_epoch'").fetchone()
+        try:
+            cur = int(row["value"]) if row else 0
+        except (TypeError, ValueError):
+            cur = 0
+        eff = max(cur, int(epoch))
+        conn.execute(
+            "INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('min_valid_epoch', ?, ?)",
+            (str(eff), now_iso),
+        )
+        return eff
+
+    def _merge_revocations_ram(
+        self,
+        leases: list[tuple[str, int]],
+        principals: list[tuple[str, int, int]],
+        tasks: list[tuple[str, int, int]],
+    ) -> None:
+        for lid, exp_at in leases:
+            self._revoked_leases_ram[lid] = max(exp_at, self._revoked_leases_ram.get(lid, 0))
+        for table, entries in ((self._revoked_principals_ram, principals), (self._revoked_tasks_ram, tasks)):
+            for target, rev_at, exp_at in entries:
+                prev = table.get(target)
+                table[target] = (max(rev_at, prev[0]), max(exp_at, prev[1])) if prev else (rev_at, exp_at)
+
     def apply_revocations(
         self,
         payload: dict[str, Any],
@@ -827,7 +900,7 @@ class ServerStore:
         peer_uid_role: str,
         request_id: str = "",
     ) -> dict[str, Any]:
-        """Applica le 4 forme restrittive di revoca in SQLite + RAM (§3.3)."""
+        """Applica le 4 forme restrittive di revoca in RAM (subito) e SQLite (§3.3)."""
         allowed_keys = {"lease_ids", "principals", "task_ids", "min_valid_epoch", "revoked_at", "reason"}
         extra_keys = set(payload.keys()) - allowed_keys
         if extra_keys:
@@ -838,70 +911,62 @@ class ServerStore:
         task_ids = payload.get("task_ids") or []
         new_epoch = payload.get("min_valid_epoch")
         reason = str(payload.get("reason") or "")[:200]
+        if not all(isinstance(x, list) for x in (lease_ids, principals, task_ids)):
+            raise ApiError(400, "INVALID_PAYLOAD", "lease_ids, principals e task_ids devono essere liste")
 
         raw_rev_at = payload.get("revoked_at")
-        if isinstance(raw_rev_at, (int, float)):
-            revoked_at = int(raw_rev_at)
-        elif isinstance(raw_rev_at, str) and raw_rev_at:
-            revoked_at = int(datetime.fromisoformat(raw_rev_at.replace("Z", "+00:00")).timestamp())
-        else:
-            revoked_at = int(time.time())
-        exp_ts = revoked_at + 900 + 30
+        revoked_at = int(time.time()) if raw_rev_at in (None, "") else self._parse_instant(raw_rev_at, "revoked_at")
 
         if new_epoch is not None:
             if not isinstance(new_epoch, int) or isinstance(new_epoch, bool) or new_epoch < 0:
                 raise ApiError(400, "INVALID_PAYLOAD", "min_valid_epoch deve essere intero >= 0")
 
-        parsed_principals: list[tuple[str, int]] = []
+        # §3.3: lease_id fino a exp + 30 s. Il lease può avere iat fino a +30 s
+        # di skew, quindi exp ≤ revoked_at + 30 + 900, accettato fino a +30.
+        lease_entries: list[tuple[str, int]] = []
+        for lid in lease_ids:
+            if not isinstance(lid, str) or not lid:
+                raise ApiError(400, "INVALID_PAYLOAD", "lease_id non valido")
+            lease_entries.append((lid, revoked_at + 30 + 900 + 30))
+        principal_entries: list[tuple[str, int, int]] = []
         for entry in principals:
             if isinstance(entry, str) and entry:
-                parsed_principals.append((entry, revoked_at))
+                sub, e_ts = entry, revoked_at
             elif isinstance(entry, dict) and isinstance(entry.get("sub"), str) and entry["sub"]:
-                e_rev = entry.get("revoked_at", revoked_at)
-                if isinstance(e_rev, (int, float)) and not isinstance(e_rev, bool):
-                    e_ts = int(e_rev)
-                elif isinstance(e_rev, str) and e_rev:
-                    e_ts = int(datetime.fromisoformat(e_rev.replace("Z", "+00:00")).timestamp())
-                else:
-                    e_ts = revoked_at
-                parsed_principals.append((entry["sub"], e_ts))
+                if set(entry) - {"sub", "revoked_at"}:
+                    raise ApiError(400, "INVALID_PAYLOAD", "campi non ammessi in principal")
+                raw = entry.get("revoked_at")
+                e_ts = revoked_at if raw in (None, "") else self._parse_instant(raw, "principals.revoked_at")
+                sub = entry["sub"]
             else:
                 raise ApiError(400, "INVALID_PAYLOAD", "principal non valido")
+            principal_entries.append((sub, e_ts, e_ts + 900 + 30))
+        task_entries: list[tuple[str, int, int]] = []
+        for tid in task_ids:
+            if not isinstance(tid, str) or not tid:
+                raise ApiError(400, "INVALID_PAYLOAD", "task_id non valido")
+            task_entries.append((tid, revoked_at, revoked_at + 900 + 30))
 
-        with self._lock:
-            if new_epoch is not None and new_epoch < self._min_valid_epoch:
-                raise ApiError(409, "EPOCH_REGRESSION", "min_valid_epoch non può decrescere")
+        with self._control_lock:
+            with self._state_lock:
+                if new_epoch is not None and new_epoch < self._min_valid_epoch:
+                    raise ApiError(409, "EPOCH_REGRESSION", "min_valid_epoch non può decrescere")
+                self._merge_revocations_ram(lease_entries, principal_entries, task_entries)
+                if new_epoch is not None and new_epoch > self._min_valid_epoch:
+                    self._min_valid_epoch = new_epoch
+                ram_epoch = self._min_valid_epoch
+            self._context_cache.clear()
+
+            now_iso = _utcnow()
             with self.store._write() as conn:
-                for lid in lease_ids:
-                    if not isinstance(lid, str) or not lid:
-                        raise ApiError(400, "INVALID_PAYLOAD", "lease_id non valido")
-                    conn.execute(
-                        "INSERT OR REPLACE INTO revoked_leases (kind, target, revoked_at, expires_at, reason) "
-                        "VALUES ('lease', ?, ?, ?, ?)",
-                        (lid, revoked_at, exp_ts, reason),
-                    )
-                for sub, sub_rev_at in parsed_principals:
-                    sub_exp = sub_rev_at + 900 + 30
-                    conn.execute(
-                        "INSERT OR REPLACE INTO revoked_leases (kind, target, revoked_at, expires_at, reason) "
-                        "VALUES ('principal', ?, ?, ?, ?)",
-                        (sub, sub_rev_at, sub_exp, reason),
-                    )
-                for tid in task_ids:
-                    if not isinstance(tid, str) or not tid:
-                        raise ApiError(400, "INVALID_PAYLOAD", "task_id non valido")
-                    conn.execute(
-                        "INSERT OR REPLACE INTO revoked_leases (kind, target, revoked_at, expires_at, reason) "
-                        "VALUES ('task', ?, ?, ?, ?)",
-                        (tid, revoked_at, exp_ts, reason),
-                    )
-                eff_epoch = self._min_valid_epoch
-                if new_epoch is not None and new_epoch > eff_epoch:
-                    eff_epoch = new_epoch
-                    conn.execute(
-                        "INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('min_valid_epoch', ?, ?)",
-                        (str(eff_epoch), _utcnow()),
-                    )
+                for lid, exp_at in lease_entries:
+                    self._upsert_revocation(conn, "lease", lid, revoked_at, exp_at, reason)
+                for sub, rev_at, exp_at in principal_entries:
+                    self._upsert_revocation(conn, "principal", sub, rev_at, exp_at, reason)
+                for tid, rev_at, exp_at in task_entries:
+                    self._upsert_revocation(conn, "task", tid, rev_at, exp_at, reason)
+                if new_epoch is not None:
+                    self._persist_epoch_monotone(conn, ram_epoch, now_iso)
                 self._append_audit_in_tx(
                     conn,
                     actor=actor,
@@ -911,30 +976,13 @@ class ServerStore:
                     status_code=200,
                     request_id=request_id,
                 )
-            # Solo dopo il commit SQLite aggiorna RAM e invalida cache
-            for lid in lease_ids:
-                self._revoked_leases_ram[lid] = exp_ts
-            for sub, sub_rev_at in parsed_principals:
-                prev = self._revoked_principals_ram.get(sub)
-                self._revoked_principals_ram[sub] = (
-                    max(sub_rev_at, prev[0]) if prev else sub_rev_at,
-                    sub_rev_at + 900 + 30,
-                )
-            for tid in task_ids:
-                prev = self._revoked_tasks_ram.get(tid)
-                self._revoked_tasks_ram[tid] = (
-                    max(revoked_at, prev[0]) if prev else revoked_at,
-                    exp_ts,
-                )
-            if new_epoch is not None and new_epoch > self._min_valid_epoch:
-                self._min_valid_epoch = new_epoch
-            self._context_cache.clear()
-            return {
-                "revoked_leases": len(lease_ids),
-                "revoked_principals": len(principals),
-                "revoked_tasks": len(task_ids),
-                "min_valid_epoch": self._min_valid_epoch,
-            }
+            with self._state_lock:
+                return {
+                    "revoked_leases": len(lease_entries),
+                    "revoked_principals": len(principal_entries),
+                    "revoked_tasks": len(task_entries),
+                    "min_valid_epoch": self._min_valid_epoch,
+                }
 
     def apply_heartbeat(
         self,
@@ -946,31 +994,42 @@ class ServerStore:
         now_mono: float | None = None,
     ) -> dict[str, Any]:
         """§3.5: heartbeat Sovereign con `seq` strettamente crescente e aggiornamento epoch/stato."""
+        extra = set(payload) - {"seq", "issued_at", "state", "min_valid_epoch", "policy_version"}
+        if extra:
+            raise ApiError(400, "INVALID_PAYLOAD", f"campi heartbeat non ammessi: {sorted(extra)}")
         seq = payload.get("seq")
         state = payload.get("state")
         min_epoch = payload.get("min_valid_epoch", 0)
-        pol_ver = str(payload.get("policy_version") or "")
+        pol_ver = payload.get("policy_version") or ""
         if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
             raise ApiError(400, "INVALID_PAYLOAD", "seq heartbeat non valido")
         if state not in _VALID_SUPERVISOR_STATES:
             raise ApiError(400, "INVALID_PAYLOAD", f"state heartbeat non valido: {state!r}")
         if not isinstance(min_epoch, int) or isinstance(min_epoch, bool) or min_epoch < 0:
             raise ApiError(400, "INVALID_PAYLOAD", "min_valid_epoch non valido")
+        if not isinstance(pol_ver, str):
+            raise ApiError(400, "INVALID_PAYLOAD", "policy_version non valida")
 
-        with self._lock:
-            if seq <= self._last_heartbeat_seq:
-                raise ApiError(409, "STALE_HEARTBEAT", "seq heartbeat non strettamente crescente")
+        with self._control_lock:
+            with self._state_lock:
+                if seq <= self._last_heartbeat_seq:
+                    raise ApiError(409, "STALE_HEARTBEAT", "seq heartbeat non strettamente crescente")
+                # Un heartbeat NON può mai uscire da EMERGENCY_STOP senza resume esplicito (§3.6)
+                target_state = "EMERGENCY_STOP" if self._system_state == "EMERGENCY_STOP" else state
+                raised = min_epoch > self._min_valid_epoch
+                if raised:
+                    self._min_valid_epoch = min_epoch
+                if target_state in ("FROZEN", "EMERGENCY_STOP"):
+                    self._system_state = target_state  # restrittivo: subito
+                eff_epoch = self._min_valid_epoch
+            if raised:
+                self._context_cache.clear()
 
-            # Un heartbeat NON può mai uscire da EMERGENCY_STOP senza resume esplicito (§3.6)!
-            target_state = "EMERGENCY_STOP" if self._system_state == "EMERGENCY_STOP" else state
-            eff_epoch = max(self._min_valid_epoch, min_epoch)
             now_iso = _utcnow()
-
             with self.store._write() as conn:
                 for k, v in (
                     ("last_heartbeat_seq", str(seq)),
                     ("last_heartbeat_at", now_iso),
-                    ("min_valid_epoch", str(eff_epoch)),
                     ("policy_version", pol_ver),
                     ("state", target_state),
                 ):
@@ -978,6 +1037,7 @@ class ServerStore:
                         "INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES (?, ?, ?)",
                         (k, v, now_iso),
                     )
+                self._persist_epoch_monotone(conn, eff_epoch, now_iso)
                 self._append_audit_in_tx(
                     conn,
                     actor=actor,
@@ -989,18 +1049,17 @@ class ServerStore:
                     request_id=request_id,
                 )
 
-            self._last_heartbeat_seq = seq
-            self._last_heartbeat_mono = time.monotonic() if now_mono is None else now_mono
-            if eff_epoch > self._min_valid_epoch:
-                self._min_valid_epoch = eff_epoch
-                self._context_cache.clear()
-            self._policy_version = pol_ver
-            self._system_state = target_state
-            return {
-                "seq": seq,
-                "state": self._system_state,
-                "min_valid_epoch": self._min_valid_epoch,
-            }
+            with self._state_lock:
+                self._last_heartbeat_seq = seq
+                self._last_heartbeat_mono = time.monotonic() if now_mono is None else now_mono
+                self._policy_version = pol_ver
+                if self._system_state != "EMERGENCY_STOP":
+                    self._system_state = target_state
+                return {
+                    "seq": seq,
+                    "state": self._system_state,
+                    "min_valid_epoch": self._min_valid_epoch,
+                }
 
     def trigger_emergency_stop(
         self,
@@ -1010,24 +1069,64 @@ class ServerStore:
         peer_uid_role: str,
         request_id: str = "",
     ) -> dict[str, Any]:
-        """§3.6: persiste EMERGENCY_STOP + stop_id su SQLite prima di rispondere 200."""
-        stop_id = str(payload.get("stop_id") or "").strip()
-        if not stop_id:
+        """§3.6: STOP in RAM subito, persistito prima del 200, idempotente per `stop_id` (W11-07)."""
+        stop_id = payload.get("stop_id")
+        if not isinstance(stop_id, str) or not stop_id.strip() or len(stop_id) > 200:
             raise ApiError(400, "INVALID_PAYLOAD", "stop_id obbligatorio")
+        stop_id = stop_id.strip()
 
-        with self._lock:
-            new_epoch = self._min_valid_epoch + 1
+        with self._control_lock:
+            with self.store._conn() as conn:
+                prior = conn.execute(
+                    "SELECT stop_id, min_valid_epoch, resumed_at FROM emergency_stops WHERE stop_id = ?",
+                    (stop_id,),
+                ).fetchone()
+            if prior is not None:
+                # Replay: esito persistito, nessun effetto su epoch, stato o stop attivo.
+                # Uno stop già ripreso non si riattiva (altrimenti un vecchio token
+                # firmato, accettato anche scaduto, bloccherebbe il sistema per sempre).
+                with self.store._write() as conn:
+                    self._append_audit_in_tx(
+                        conn,
+                        actor=actor,
+                        peer_uid_role=peer_uid_role,
+                        operation="POST /v1/internal/emergency-stop",
+                        object_uid=stop_id,
+                        result="allow",
+                        status_code=200,
+                        request_id=request_id,
+                    )
+                out = {
+                    "state": "EMERGENCY_STOP",
+                    "stop_id": stop_id,
+                    "min_valid_epoch": int(prior["min_valid_epoch"]),
+                    "replayed": True,
+                }
+                if prior["resumed_at"]:
+                    out["resumed_at"] = prior["resumed_at"]
+                return out
+
+            with self._state_lock:
+                new_epoch = self._min_valid_epoch + 1
+                self._system_state = "EMERGENCY_STOP"
+                self._stop_id = stop_id
+                self._min_valid_epoch = new_epoch
+            self._context_cache.clear()
+            self._packs.clear()
+
             now_iso = _utcnow()
             with self.store._write() as conn:
-                for k, v in (
-                    ("state", "EMERGENCY_STOP"),
-                    ("stop_id", stop_id),
-                    ("min_valid_epoch", str(new_epoch)),
-                ):
+                conn.execute(
+                    "INSERT INTO emergency_stops (stop_id, min_valid_epoch, created_at, resumed_at) "
+                    "VALUES (?, ?, ?, NULL)",
+                    (stop_id, new_epoch, now_iso),
+                )
+                for k, v in (("state", "EMERGENCY_STOP"), ("stop_id", stop_id)):
                     conn.execute(
                         "INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES (?, ?, ?)",
                         (k, v, now_iso),
                     )
+                self._persist_epoch_monotone(conn, new_epoch, now_iso)
                 self._append_audit_in_tx(
                     conn,
                     actor=actor,
@@ -1038,11 +1137,6 @@ class ServerStore:
                     status_code=200,
                     request_id=request_id,
                 )
-            self._system_state = "EMERGENCY_STOP"
-            self._stop_id = stop_id
-            self._min_valid_epoch = new_epoch
-            self._context_cache.clear()
-            self._packs.clear()
             return {"state": "EMERGENCY_STOP", "stop_id": stop_id, "min_valid_epoch": new_epoch}
 
     def resume_from_emergency_stop(
@@ -1059,11 +1153,12 @@ class ServerStore:
         if not stop_id or not nonce:
             raise ApiError(400, "INVALID_PAYLOAD", "stop_id e nonce obbligatori")
 
-        with self._lock:
-            if self._system_state != "EMERGENCY_STOP":
-                raise ApiError(409, "NOT_IN_EMERGENCY_STOP", "il sistema non è in EMERGENCY_STOP")
-            if stop_id != self._stop_id:
-                raise ApiError(409, "STOP_ID_MISMATCH", "stop_id non coincide con lo stop attivo")
+        with self._control_lock:
+            with self._state_lock:
+                if self._system_state != "EMERGENCY_STOP":
+                    raise ApiError(409, "NOT_IN_EMERGENCY_STOP", "il sistema non è in EMERGENCY_STOP")
+                if stop_id != self._stop_id:
+                    raise ApiError(409, "STOP_ID_MISMATCH", "stop_id non coincide con lo stop attivo")
 
             now_iso = _utcnow()
             exp_ts = int(time.time()) + 365 * 86_400
@@ -1086,6 +1181,10 @@ class ServerStore:
                     "INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('stop_id', '', ?)",
                     (now_iso,),
                 )
+                conn.execute(
+                    "UPDATE emergency_stops SET resumed_at = ? WHERE stop_id = ? AND resumed_at IS NULL",
+                    (now_iso, stop_id),
+                )
                 self._append_audit_in_tx(
                     conn,
                     actor=actor,
@@ -1096,9 +1195,12 @@ class ServerStore:
                     status_code=200,
                     request_id=request_id,
                 )
-            self._system_state = "RUNNING"
-            self._stop_id = ""
-            self._last_heartbeat_mono = time.monotonic()
+            with self._state_lock:
+                # Uno STOP forzato (keyring, stato corrotto) arrivato nel frattempo vince.
+                if self._stop_id == stop_id:
+                    self._system_state = "RUNNING"
+                    self._stop_id = ""
+                    self._last_heartbeat_mono = time.monotonic()
             return {"state": "RUNNING", "resumed_stop_id": stop_id}
 
     def consume_admin_jti(self, jti: str, exp: int) -> None:

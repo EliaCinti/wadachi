@@ -164,10 +164,6 @@ def _decode_jws_strict(
     if _FORBIDDEN_JWS_HEADERS.intersection(header.keys()):
         raise AuthError("AUTH_INVALID", "header JWS vietato presente", 401)
 
-    # Passo 5 (typ su header)
-    if header.get("typ") != expected_typ:
-        raise AuthError("AUTH_INVALID", f"typ JWS errato (atteso {expected_typ})", 401)
-
     # Passo 3: kid noto nel keyring corretto
     kid = header.get("kid")
     if not isinstance(kid, str) or not kid:
@@ -176,28 +172,36 @@ def _decode_jws_strict(
     if pub is None:
         raise AuthError("AUTH_INVALID", "kid sconosciuto nel keyring", 401)
 
-    # Passo 4: verifica firma Ed25519 (controlliamo i tempi esplicitamente al passo 6)
+    # Passo 4: solo la firma Ed25519. iss/aud/typ al passo 5, tempi al passo 6:
+    # l'ordine conta per la precedenza degli errori (§3.2, W11-16).
     try:
         payload = jwt.decode(
             token,
             key=pub,
             algorithms=["EdDSA"],
-            audience=expected_aud,
-            issuer=expected_iss,
             options={
                 "verify_signature": True,
                 "verify_exp": False,
                 "verify_nbf": False,
                 "verify_iat": False,
-                "verify_iss": True,
-                "verify_aud": True,
+                "verify_iss": False,
+                "verify_aud": False,
             },
         )
     except Exception as exc:
-        raise AuthError("AUTH_INVALID", f"verifica firma/claim fallita: {exc}", 401) from exc
+        raise AuthError("AUTH_INVALID", f"verifica firma fallita: {exc}", 401) from exc
 
     if not isinstance(payload, dict):
         raise AuthError("AUTH_INVALID", "payload JWS non oggetto JSON", 401)
+
+    # Passo 5: iss, aud, typ
+    if payload.get("iss") != expected_iss:
+        raise AuthError("AUTH_INVALID", f"iss errato (atteso {expected_iss})", 401)
+    aud = payload.get("aud")
+    if not (aud == expected_aud or (isinstance(aud, list) and aud == [expected_aud])):
+        raise AuthError("AUTH_INVALID", f"aud errato (atteso {expected_aud})", 401)
+    if header.get("typ") != expected_typ:
+        raise AuthError("AUTH_INVALID", f"typ JWS errato (atteso {expected_typ})", 401)
 
     # Passo 6: controlli temporali (esclusi solo per emergency-stop fail-safe)
     if not allow_expired:
@@ -302,6 +306,68 @@ def parse_and_validate_lease(
         nbf=nbf,
         exp=exp,
     )
+
+
+# ── Comandi firmati del piano di controllo (W11-05) ───────────
+
+_REGISTERED_CLAIMS = frozenset({"iss", "aud", "sub", "iat", "nbf", "exp", "jti"})
+
+COMMAND_FIELDS: dict[str, frozenset[str]] = {
+    # §3.3: solo le quattro forme restrittive, più il cutoff e una nota
+    "revocation": frozenset({"lease_ids", "principals", "task_ids", "min_valid_epoch", "revoked_at", "reason"}),
+    # §3.5
+    "heartbeat": frozenset({"seq", "issued_at", "state", "min_valid_epoch", "policy_version"}),
+    # §3.6
+    "emergency_stop": frozenset({"stop_id", "nonce", "issued_at", "expires_at", "reason"}),
+    "resume": frozenset({"stop_id", "nonce", "issued_at", "expires_at", "approved_by", "amr"}),
+}
+
+COMMAND_REQUIRED: dict[str, frozenset[str]] = {
+    "revocation": frozenset(),
+    "heartbeat": frozenset({"seq", "state", "min_valid_epoch"}),
+    "emergency_stop": frozenset({"stop_id"}),
+    "resume": frozenset({"stop_id", "nonce", "approved_by", "amr"}),
+}
+
+
+def _as_epoch_seconds(value: Any, field: str) -> int:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value)
+    if isinstance(value, str) and value:
+        from datetime import datetime
+
+        try:
+            return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            pass
+    raise AuthError("INVALID_PAYLOAD", f"{field} non è un istante valido", 400)
+
+
+def extract_signed_command(payload: dict[str, Any], kind: str) -> dict[str, Any]:
+    """Il comando da applicare è il payload JWS firmato, non il body (W11-05, §3.3 "corpo firmato").
+
+    Campi ammessi e obbligatori sono fissi per tipo di comando. Un claim
+    sconosciuto → 400 senza mutazioni. `issued_at`/`expires_at`, se presenti,
+    devono coincidere con `iat`/`exp` (stessa firma, nessuna seconda verità),
+    tranne per lo STOP: lì l'asimmetria fail-safe del §3.6 non guarda i tempi.
+    """
+    allowed = COMMAND_FIELDS[kind]
+    extra = set(payload) - allowed - _REGISTERED_CLAIMS
+    if extra:
+        raise AuthError("INVALID_PAYLOAD", f"claim non ammessi nel comando {kind}: {sorted(extra)}", 400)
+    command = {k: payload[k] for k in allowed if k in payload}
+    missing = [k for k in sorted(COMMAND_REQUIRED[kind]) if k not in command]
+    if missing:
+        raise AuthError("INVALID_PAYLOAD", f"claim obbligatori mancanti nel comando {kind}: {missing}", 400)
+    if kind == "revocation" and not any(
+        k in command for k in ("lease_ids", "principals", "task_ids", "min_valid_epoch")
+    ):
+        raise AuthError("INVALID_PAYLOAD", "revoca senza alcuna forma restrittiva", 400)
+    if kind != "emergency_stop":
+        for field, claim in (("issued_at", "iat"), ("expires_at", "exp")):
+            if field in command and _as_epoch_seconds(command[field], field) != int(payload.get(claim, -1)):
+                raise AuthError("INVALID_PAYLOAD", f"{field} non coincide con {claim} firmato", 400)
+    return command
 
 
 def verify_revocation_jws(

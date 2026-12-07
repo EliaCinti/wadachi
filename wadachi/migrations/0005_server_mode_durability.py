@@ -9,12 +9,15 @@ Migrazione v5 — durabilità Server Mode (correzioni W-P1.1, additiva).
   - `memories.disputes_uid`: la relazione `disputes` vive nel DB canonico, così la
     proiezione Markdown è rigenerabile da SQLite.
   - `emergency_stops`: STOP idempotente anche dopo un riavvio (W11-07).
+  - `audit_events.hash_format`: 1 = formato v1 (seq fuori dall'hash), 2 = `seq`
+    e `hash_format` dentro il payload canonico (W11-12). Le righe esistenti
+    restano 1 e si verificano come tali; dopo la prima riga 2 non si torna a 1.
 
 REGOLA FERREA (`migrations/__init__.py`): una `conn.execute()` per statement.
 """
 
 VERSION = 5
-DESCRIPTION = "server_mode_durability: journal relativo + file_hash, event_id tombstone, emergency_stops"
+DESCRIPTION = "server_mode_durability: journal relativo + file_hash, event_id tombstone, emergency_stops, audit hash_format"
 
 
 def _has_column(conn, table: str, col: str) -> bool:
@@ -32,6 +35,8 @@ def up(conn):
             conn.execute(f"ALTER TABLE write_journal ADD COLUMN {col} {spec}")
     if not _has_column(conn, "tombstones", "event_id"):
         conn.execute("ALTER TABLE tombstones ADD COLUMN event_id TEXT NOT NULL DEFAULT ''")
+    if not _has_column(conn, "audit_events", "hash_format"):
+        conn.execute("ALTER TABLE audit_events ADD COLUMN hash_format INTEGER NOT NULL DEFAULT 1")
     if not _has_column(conn, "memories", "disputes_uid"):
         conn.execute("ALTER TABLE memories ADD COLUMN disputes_uid TEXT")
     conn.execute(

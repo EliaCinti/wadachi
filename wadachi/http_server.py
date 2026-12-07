@@ -409,6 +409,9 @@ def create_op_app(ctx: ServerContext) -> Starlette:
         except PermissionError:
             return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
         except AuthError as exc:
+            if getattr(exc, "audited", False):
+                # Già registrato dal rollback di `_write_tx` (W11-12): un solo evento.
+                return _error_response(exc.status_code, exc.code, str(exc), rid)
             # In un thread: l'audit attende il lock SQLite di un eventuale
             # scrittore lento e non deve mai fermare il loop (W11-14).
             await asyncio.to_thread(

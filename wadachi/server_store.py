@@ -241,8 +241,32 @@ class ServerStore:
             raise ApiError(503, "DEGRADED", "scadenza della richiesta superata prima del commit")
         self.check_operational_access(lease, is_write=True)
 
+    def _lease_audit(self, lease: LeaseClaims, *, peer_uid_role: str, operation: str,
+                     request_id: str, **extra: Any) -> dict[str, Any]:
+        """Contesto di audit dei dinieghi per `_write_tx` (W11-12)."""
+        return {
+            "actor": lease.sub, "peer_uid_role": peer_uid_role, "lease_id": lease.jti,
+            "operation": operation, "policy_version": lease.policy_version,
+            "correlation_id": lease.correlation_id, "request_id": request_id, **extra,
+        }
+
+    def _audit_denial(self, audit: dict[str, Any], exc: BaseException) -> None:
+        """Diniego registrato in una transazione propria, DOPO il rollback (W11-12).
+
+        Nella stessa transazione il rollback cancellerebbe anche l'evento.
+        Un errore di audit non trasforma mai un diniego in altro: il diniego resta.
+        """
+        try:
+            self.record_audit(**{**audit, "result": "deny", "status_code": int(getattr(exc, "status_code", 500))})
+        except Exception:
+            pass
+        try:
+            exc.audited = True  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
     @contextmanager
-    def _write_tx(self, lease: LeaseClaims | None = None):
+    def _write_tx(self, lease: LeaseClaims | None = None, audit: dict[str, Any] | None = None):
         """`BEGIN IMMEDIATE` con due liste di hook.
 
         `before_commit`: eseguiti dopo il corpo e subito prima del COMMIT (guardia
@@ -261,7 +285,7 @@ class ServerStore:
             for fn in hooks.before_commit:
                 fn()
             conn.execute("COMMIT")
-        except BaseException:
+        except BaseException as exc:
             try:
                 conn.execute("ROLLBACK")
             except sqlite3.Error:
@@ -273,6 +297,13 @@ class ServerStore:
                     # Senza `void` il tombstone resta: al riavvio la cancellazione
                     # autorizzata viene completata (fail verso la cancellazione).
                     pass
+            if (
+                audit is not None
+                and isinstance(exc, (ApiError, AuthError))
+                and not getattr(exc, "audited", False)
+            ):
+                conn.close()
+                self._audit_denial(audit, exc)
             raise
         finally:
             conn.close()
@@ -675,6 +706,52 @@ class ServerStore:
 
     # ── Audit Hash-Chain (§5.5, W15) ──────────────────────────
 
+    AUDIT_HASH_FORMAT = 2
+    _AUDIT_FIELDS = (
+        "id", "timestamp", "actor", "peer_uid_role", "lease_id", "operation",
+        "object_uid", "namespaces", "policy_version", "result", "status_code",
+        "correlation_id", "request_id", "prev_hash",
+    )
+
+    @classmethod
+    def audit_canonical_payload(cls, event: dict[str, Any]) -> dict[str, Any]:
+        """Payload canonico di un evento (forma documentata in docs/AUDIT_CHAIN.md).
+
+        Formato 2: i campi di `_AUDIT_FIELDS` più `seq` e `hash_format`.
+        Formato 1 (righe precedenti): solo `_AUDIT_FIELDS`.
+        """
+        payload = {k: event[k] for k in cls._AUDIT_FIELDS}
+        payload["namespaces"] = list(payload["namespaces"])
+        payload["status_code"] = int(payload["status_code"])
+        if int(event.get("hash_format", 1)) >= 2:
+            payload["seq"] = int(event["seq"])
+            payload["hash_format"] = int(event["hash_format"])
+        return payload
+
+    @classmethod
+    def audit_event_hash(cls, event: dict[str, Any]) -> str:
+        """`"sha256:" + hex(SHA-256(prev_hash_utf8 || canonical_json(payload)))`."""
+        return "sha256:" + sha256_hex(
+            event["prev_hash"].encode("utf-8") + canonical_json(cls.audit_canonical_payload(event))
+        )
+
+    @classmethod
+    def verify_audit_events(cls, events: list[dict[str, Any]], *, start_seq: int = 1,
+                            start_prev: str = GENESIS_HASH) -> tuple[bool, int | None]:
+        """Verifica catena, continuità di `seq` e assenza di downgrade di formato."""
+        expected_prev, expected_seq, seen_v2 = start_prev, start_seq, False
+        for ev in events:
+            seq, fmt = int(ev["seq"]), int(ev.get("hash_format", 1))
+            if seq != expected_seq or ev["prev_hash"] != expected_prev:
+                return False, seq
+            if fmt not in (1, 2) or (seen_v2 and fmt < 2):
+                return False, seq
+            seen_v2 = seen_v2 or fmt >= 2
+            if cls.audit_event_hash(ev) != ev["hash"]:
+                return False, seq
+            expected_prev, expected_seq = ev["hash"], seq + 1
+        return True, None
+
     def _append_audit_in_tx(
         self,
         conn: sqlite3.Connection,
@@ -691,24 +768,28 @@ class ServerStore:
         correlation_id: str = "",
         request_id: str = "",
     ) -> dict[str, Any]:
-        """Scrive un AuditEvent redatto e concatenato via SHA-256 nella transazione `conn`."""
+        """Scrive un AuditEvent redatto e concatenato via SHA-256 nella transazione `conn`.
+
+        `seq` è assegnato qui (MAX+1 dentro la transazione di scrittura, che è
+        serializzata da BEGIN IMMEDIATE) e fa parte dell'hash (W11-12): togliere
+        o rinumerare una riga rompe la verifica.
+        """
         last = conn.execute(
-            "SELECT hash FROM audit_events ORDER BY seq DESC LIMIT 1"
+            "SELECT seq, hash FROM audit_events ORDER BY seq DESC LIMIT 1"
         ).fetchone()
         prev_hash = last["hash"] if last else GENESIS_HASH
-        ev_id = f"aud_{uuid7()}"
-        ts = _utcnow()
-        ns_list = sorted(set(namespaces or []))
-
-        canonical_payload = {
-            "id": ev_id,
-            "timestamp": ts,
+        seq = (int(last["seq"]) + 1) if last else 1
+        event: dict[str, Any] = {
+            "seq": seq,
+            "hash_format": self.AUDIT_HASH_FORMAT,
+            "id": f"aud_{uuid7()}",
+            "timestamp": _utcnow(),
             "actor": actor,
             "peer_uid_role": peer_uid_role,
             "lease_id": lease_id,
             "operation": operation,
             "object_uid": object_uid,
-            "namespaces": ns_list,
+            "namespaces": sorted(set(namespaces or [])),
             "policy_version": policy_version,
             "result": result,
             "status_code": int(status_code),
@@ -716,24 +797,20 @@ class ServerStore:
             "request_id": request_id,
             "prev_hash": prev_hash,
         }
-        ev_hash = "sha256:" + sha256_hex(
-            prev_hash.encode("utf-8") + canonical_json(canonical_payload)
-        )
-        cur = conn.execute(
+        event["hash"] = self.audit_event_hash(event)
+        conn.execute(
             """INSERT INTO audit_events (
-                id, timestamp, actor, peer_uid_role, lease_id, operation,
+                seq, hash_format, id, timestamp, actor, peer_uid_role, lease_id, operation,
                 object_uid, namespaces, policy_version, result, status_code,
                 correlation_id, request_id, prev_hash, hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                ev_id, ts, actor, peer_uid_role, lease_id, operation,
-                object_uid, json.dumps(ns_list), policy_version, result,
-                int(status_code), correlation_id, request_id, prev_hash, ev_hash,
+                seq, event["hash_format"], event["id"], event["timestamp"], actor, peer_uid_role,
+                lease_id, operation, object_uid, json.dumps(event["namespaces"]), policy_version,
+                result, int(status_code), correlation_id, request_id, prev_hash, event["hash"],
             ),
         )
-        canonical_payload["seq"] = cur.lastrowid
-        canonical_payload["hash"] = ev_hash
-        return canonical_payload
+        return event
 
     def record_audit(self, **kwargs: Any) -> dict[str, Any]:
         """Scrive un evento audit autonomo (letture, dinieghi, PEER_REJECTED).
@@ -761,36 +838,15 @@ class ServerStore:
         return out
 
     def verify_audit_chain(self) -> tuple[bool, int | None]:
-        """Verifica l'integrità della catena di hash di `audit_events`."""
+        """Verifica integrità della catena, continuità di `seq` e formato."""
         with self.store._conn() as conn:
             rows = conn.execute("SELECT * FROM audit_events ORDER BY seq ASC").fetchall()
-        expected_prev = GENESIS_HASH
+        events = []
         for r in rows:
-            if r["prev_hash"] != expected_prev:
-                return False, r["seq"]
-            payload = {
-                "id": r["id"],
-                "timestamp": r["timestamp"],
-                "actor": r["actor"],
-                "peer_uid_role": r["peer_uid_role"],
-                "lease_id": r["lease_id"],
-                "operation": r["operation"],
-                "object_uid": r["object_uid"],
-                "namespaces": json.loads(r["namespaces"] or "[]"),
-                "policy_version": r["policy_version"],
-                "result": r["result"],
-                "status_code": r["status_code"],
-                "correlation_id": r["correlation_id"],
-                "request_id": r["request_id"],
-                "prev_hash": r["prev_hash"],
-            }
-            calc = "sha256:" + sha256_hex(
-                expected_prev.encode("utf-8") + canonical_json(payload)
-            )
-            if calc != r["hash"]:
-                return False, r["seq"]
-            expected_prev = r["hash"]
-        return True, None
+            d = dict(r)
+            d["namespaces"] = json.loads(d["namespaces"] or "[]")
+            events.append(d)
+        return self.verify_audit_events(events)
 
     # ── Stato di sistema, Heartbeat, Revoche, Kill-Switch (§3.3–3.6) ──
 
@@ -1411,8 +1467,10 @@ class ServerStore:
         if disputes_uid is not None and not isinstance(disputes_uid, str):
             raise ApiError(400, "INVALID_PAYLOAD", "disputes_uid deve essere stringa")
 
+        audit = self._lease_audit(lease, peer_uid_role=peer_uid_role, operation="POST /v1/memories",
+                                  request_id=request_id, namespaces=[ns])
         with self._lock:
-            with self._write_tx(lease=lease) as (conn, hooks):
+            with self._write_tx(lease=lease, audit=audit) as (conn, hooks):
                 cached = self._check_idempotency(
                     conn, effective_key=eff_key, body_digest=body_digest, lease=lease
                 )
@@ -1624,19 +1682,15 @@ class ServerStore:
                 )
                 raise ApiError(400, "SECRET_DETECTED", "possibile segreto rilevato nel contenuto")
 
+        audit = self._lease_audit(lease, peer_uid_role=peer_uid_role, operation="PATCH /v1/memories/{uid}",
+                                  request_id=request_id, object_uid=uid)
         with self._lock:
-            with self._write_tx(lease=lease) as (conn, hooks):
+            with self._write_tx(lease=lease, audit=audit) as (conn, hooks):
                 # Ordine §5.2: visibilità (404 anti-oracle) PRIMA di expected_revision (409)
                 row = self._fetch_visible_memory_row(conn, uid, lease, required_cap="write")
                 if row is None:
-                    self._append_audit_in_tx(
-                        conn,
-                        actor=lease.sub, peer_uid_role=peer_uid_role, lease_id=lease.jti,
-                        operation="PATCH /v1/memories/{uid}", object_uid=uid,
-                        policy_version=lease.policy_version, result="deny", status_code=404,
-                        correlation_id=lease.correlation_id, request_id=request_id,
-                    )
                     raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
+                audit["namespaces"] = [row["namespace"]]
 
                 by_ns = {g.namespace: g for g in lease.grants}
                 grant = by_ns[row["namespace"]]
@@ -1646,14 +1700,6 @@ class ServerStore:
                     row["namespace"].startswith("task/")
                     or row["namespace"].startswith("agent/")
                 ):
-                    self._append_audit_in_tx(
-                        conn,
-                        actor=lease.sub, peer_uid_role=peer_uid_role, lease_id=lease.jti,
-                        operation="PATCH /v1/memories/{uid}", object_uid=uid,
-                        namespaces=[row["namespace"]], policy_version=lease.policy_version,
-                        result="deny", status_code=403,
-                        correlation_id=lease.correlation_id, request_id=request_id,
-                    )
                     raise ApiError(403, "ACL_DENIED", "record verified non modificabile dal piano operativo")
 
                 # §4.2.3 (W11-11): stessa regola della creazione. Il nuovo contenuto
@@ -1669,14 +1715,6 @@ class ServerStore:
                 # Precondizione OCC (§5.2)
                 if row["revision"] != exp_rev:
                     extra = {"current_revision": row["revision"]} if grant.allows("read", row["sensitivity"]) else {}
-                    self._append_audit_in_tx(
-                        conn,
-                        actor=lease.sub, peer_uid_role=peer_uid_role, lease_id=lease.jti,
-                        operation="PATCH /v1/memories/{uid}", object_uid=uid,
-                        namespaces=[row["namespace"]], policy_version=lease.policy_version,
-                        result="deny", status_code=409,
-                        correlation_id=lease.correlation_id, request_id=request_id,
-                    )
                     raise ApiError(409, "REVISION_CONFLICT", "expected_revision non corrisponde", extra=extra)
 
                 now = _utcnow()
@@ -1754,8 +1792,16 @@ class ServerStore:
         is_admin: bool = False,
     ) -> dict[str, Any]:
         """DELETE /v1/memories/{uid}: propagazione completa + tombstone minimo + log esterno (§7)."""
+        audit = {
+            "actor": actor, "peer_uid_role": peer_uid_role,
+            "lease_id": lease.jti if lease else "",
+            "operation": "DELETE /v1/memories/{uid}", "object_uid": uid,
+            "policy_version": lease.policy_version if lease else "",
+            "correlation_id": lease.correlation_id if lease else "",
+            "request_id": request_id,
+        }
         with self._lock:
-            with self._write_tx(lease=None if is_admin else lease) as (conn, hooks):
+            with self._write_tx(lease=None if is_admin else lease, audit=audit) as (conn, hooks):
                 if is_admin:
                     if conn.execute("SELECT 1 FROM tombstones WHERE uid = ?", (uid,)).fetchone():
                         raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
@@ -1765,17 +1811,8 @@ class ServerStore:
                     row = self._fetch_visible_memory_row(conn, uid, lease, required_cap="delete")
 
                 if row is None:
-                    self._append_audit_in_tx(
-                        conn,
-                        actor=actor, peer_uid_role=peer_uid_role,
-                        lease_id=lease.jti if lease else "",
-                        operation="DELETE /v1/memories/{uid}", object_uid=uid,
-                        policy_version=lease.policy_version if lease else "",
-                        result="deny", status_code=404,
-                        correlation_id=lease.correlation_id if lease else "",
-                        request_id=request_id,
-                    )
                     raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
+                audit["namespaces"] = [row["namespace"]]
 
                 if not is_admin:
                     assert lease is not None
@@ -1783,14 +1820,6 @@ class ServerStore:
                     if not can_delete_operational(
                         grant, record_namespace=row["namespace"], record_status=row["status"]
                     ):
-                        self._append_audit_in_tx(
-                            conn,
-                            actor=actor, peer_uid_role=peer_uid_role, lease_id=lease.jti,
-                            operation="DELETE /v1/memories/{uid}", object_uid=uid,
-                            namespaces=[row["namespace"]], policy_version=lease.policy_version,
-                            result="deny", status_code=403,
-                            correlation_id=lease.correlation_id, request_id=request_id,
-                        )
                         raise ApiError(403, "ACL_DENIED", "cancellazione vietata sul piano operativo")
 
                 now = _utcnow()
@@ -2395,8 +2424,10 @@ class ServerStore:
         limits = payload.get("limits") or []
         outcome = payload.get("outcome")
 
+        audit = self._lease_audit(lease, peer_uid_role=peer_uid_role, operation="POST /v1/handoffs",
+                                  request_id=request_id, namespaces=[ns])
         with self._lock:
-            with self._write_tx(lease=lease) as (conn, _hooks):
+            with self._write_tx(lease=lease, audit=audit) as (conn, _hooks):
                 cached = self._check_idempotency(
                     conn, effective_key=eff_key, body_digest=body_digest, lease=lease
                 )
@@ -2543,8 +2574,10 @@ class ServerStore:
         if detect_secret(note):
             raise ApiError(400, "SECRET_DETECTED", "possibile segreto rilevato nel feedback")
 
+        audit = self._lease_audit(lease, peer_uid_role=peer_uid_role, operation="POST /v1/feedback",
+                                  request_id=request_id, object_uid=mem_uid)
         with self._lock:
-            with self._write_tx(lease=lease) as (conn, _hooks):
+            with self._write_tx(lease=lease, audit=audit) as (conn, _hooks):
                 row = self._fetch_visible_memory_row(conn, mem_uid, lease, required_cap="propose")
                 if row is None:
                     raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
@@ -2660,8 +2693,10 @@ class ServerStore:
             raise ApiError(400, "INVALID_PAYLOAD", f"stato non valido: {target_status!r}")
         if target_sensitivity is not None and target_sensitivity not in VALID_SENSITIVITIES:
             raise ApiError(400, "INVALID_PAYLOAD", f"sensibilità non valida: {target_sensitivity!r}")
+        audit = {"actor": actor, "peer_uid_role": peer_uid_role, "operation": "POST /v1/admin/promote",
+                 "object_uid": uid, "request_id": request_id}
         with self._lock:
-            with self._write_tx() as (conn, hooks):
+            with self._write_tx(audit=audit) as (conn, hooks):
                 row = conn.execute("SELECT * FROM memories WHERE uid = ?", (uid,)).fetchone()
                 if row is None:
                     raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
@@ -2727,8 +2762,10 @@ class ServerStore:
         Un arresto in mezzo lascia il registro più completo del DB: al riavvio il
         tombstone torna nel DB (errore nella direzione sicura).
         """
+        audit = {"actor": actor, "peer_uid_role": peer_uid_role, "operation": "DELETE /v1/admin/tombstones/{uid}",
+                 "object_uid": uid, "request_id": request_id}
         with self._lock:
-            with self._write_tx() as (conn, hooks):
+            with self._write_tx(audit=audit) as (conn, hooks):
                 row = conn.execute("SELECT * FROM tombstones WHERE uid = ?", (uid,)).fetchone()
                 if row is None:
                     raise ApiError(404, "NOT_FOUND", "tombstone non trovato")

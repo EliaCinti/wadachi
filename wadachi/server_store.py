@@ -20,6 +20,7 @@ tutti gli invarianti di `wadachi-contract-v1.md`:
 from __future__ import annotations
 
 import hashlib
+import contextvars
 import json
 import os
 import shutil
@@ -75,6 +76,17 @@ CONTEXT_PACK_TTL_SECONDS = 300
 GENESIS_HASH = "sha256:" + ("0" * 64)
 TOMBSTONE_MIN_RETENTION_DAYS = 100
 """§7.4 / R63: retention massima dei backup (3 mesi) + margine."""
+
+
+REQUEST_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "wadachi_request_deadline", default=None
+)
+"""Scadenza (time.monotonic) della richiesta operativa in corso (W11-14).
+
+L'handler HTTP la imposta prima di `asyncio.to_thread`, che copia il contesto
+nel thread: dopo un timeout la risposta 503 è già partita, ma lo scrittore che
+arriva al COMMIT trova la scadenza superata e fa rollback.
+"""
 
 
 @dataclass
@@ -214,8 +226,20 @@ class ServerStore:
 
     # ── Transazioni con hook pre-commit (W11-01, W11-14) ──────
 
+    def _precommit_guard(self, lease: LeaseClaims) -> None:
+        """W11-14: subito prima del COMMIT, lo stato vale quanto all'ingresso.
+
+        Revoca, epoch, STOP/FROZEN/DEGRADED, scadenza del lease (passi 7–9) e
+        scadenza della richiesta. Gira prima di ogni altro hook pre-commit,
+        quindi una cancellazione revocata non accoda mai il tombstone.
+        """
+        deadline = REQUEST_DEADLINE.get()
+        if deadline is not None and time.monotonic() > deadline:
+            raise ApiError(503, "DEGRADED", "scadenza della richiesta superata prima del commit")
+        self.check_operational_access(lease, is_write=True)
+
     @contextmanager
-    def _write_tx(self):
+    def _write_tx(self, lease: LeaseClaims | None = None):
         """`BEGIN IMMEDIATE` con due liste di hook.
 
         `before_commit`: eseguiti dopo il corpo e subito prima del COMMIT (guardia
@@ -229,6 +253,8 @@ class ServerStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             yield conn, hooks
+            if lease is not None:
+                self._precommit_guard(lease)
             for fn in hooks.before_commit:
                 fn()
             conn.execute("COMMIT")
@@ -1373,7 +1399,7 @@ class ServerStore:
             raise ApiError(400, "INVALID_PAYLOAD", "disputes_uid deve essere stringa")
 
         with self._lock:
-            with self._write_tx() as (conn, hooks):
+            with self._write_tx(lease=lease) as (conn, hooks):
                 cached = self._check_idempotency(
                     conn, effective_key=eff_key, body_digest=body_digest, lease=lease
                 )
@@ -1586,7 +1612,7 @@ class ServerStore:
                 raise ApiError(400, "SECRET_DETECTED", "possibile segreto rilevato nel contenuto")
 
         with self._lock:
-            with self._write_tx() as (conn, hooks):
+            with self._write_tx(lease=lease) as (conn, hooks):
                 # Ordine §5.2: visibilità (404 anti-oracle) PRIMA di expected_revision (409)
                 row = self._fetch_visible_memory_row(conn, uid, lease, required_cap="write")
                 if row is None:
@@ -1716,7 +1742,7 @@ class ServerStore:
     ) -> dict[str, Any]:
         """DELETE /v1/memories/{uid}: propagazione completa + tombstone minimo + log esterno (§7)."""
         with self._lock:
-            with self._write_tx() as (conn, hooks):
+            with self._write_tx(lease=None if is_admin else lease) as (conn, hooks):
                 if is_admin:
                     if conn.execute("SELECT 1 FROM tombstones WHERE uid = ?", (uid,)).fetchone():
                         raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
@@ -2279,7 +2305,7 @@ class ServerStore:
         outcome = payload.get("outcome")
 
         with self._lock:
-            with self.store._write() as conn:
+            with self._write_tx(lease=lease) as (conn, _hooks):
                 cached = self._check_idempotency(
                     conn, effective_key=eff_key, body_digest=body_digest, lease=lease
                 )
@@ -2414,7 +2440,7 @@ class ServerStore:
             raise ApiError(400, "SECRET_DETECTED", "possibile segreto rilevato nel feedback")
 
         with self._lock:
-            with self.store._write() as conn:
+            with self._write_tx(lease=lease) as (conn, _hooks):
                 row = self._fetch_visible_memory_row(conn, mem_uid, lease, required_cap="propose")
                 if row is None:
                     raise ApiError(404, "NOT_FOUND", "risorsa non trovata")

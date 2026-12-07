@@ -34,6 +34,7 @@ import stat
 import struct
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
@@ -58,7 +59,7 @@ from wadachi.auth import (
     verify_resume_jws,
     verify_revocation_jws,
 )
-from wadachi.server_store import ApiError, ServerStore
+from wadachi.server_store import REQUEST_DEADLINE, ApiError, ServerStore
 from wadachi.uid import canonical_body_sha256, canonical_json, uuid7
 
 MAX_PAYLOAD_BYTES = 64 * 1024
@@ -217,6 +218,7 @@ class ServerContext:
         max_concurrent_total: int = MAX_CONCURRENT_TOTAL,
         max_concurrent_per_sub: int = MAX_CONCURRENT_PER_SUB,
         pre_response_hook: Callable[[LeaseClaims], None] | None = None,
+        op_timeout_s: float = OP_TIMEOUT_SECONDS,
     ):
         self.store = server_store
         self.broker_keyring = broker_keyring
@@ -228,6 +230,7 @@ class ServerContext:
         self.limiter = ConcurrencyLimiter(max_concurrent_total, max_concurrent_per_sub)
         # Hook deterministico per testare revoche in-flight (W03) prima della serializzazione
         self.pre_response_hook = pre_response_hook
+        self.op_timeout_s = float(op_timeout_s)
 
     def reload_keyrings(self) -> None:
         """§3.8: ricarica keyring su SIGHUP; errore → EMERGENCY_STOP (fail-closed)."""
@@ -256,10 +259,40 @@ def _req_id(request: Request) -> str:
 
 
 async def _read_bounded_body(request: Request, max_bytes: int = MAX_PAYLOAD_BYTES) -> bytes:
-    body = await request.body()
-    if len(body) > max_bytes:
-        raise ApiError(429, "QUOTA_EXCEEDED", f"payload supera il limite di {max_bytes} byte")
+    """W11-14: limite applicato durante la lettura, mai dopo aver accumulato tutto.
+
+    `Content-Length` oltre il limite → rifiuto senza leggere. Senza
+    `Content-Length` (chunked) la lettura si interrompe al primo byte oltre.
+    """
+    raw_len = request.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            declared = int(raw_len)
+        except ValueError as exc:
+            raise ApiError(400, "INVALID_PAYLOAD", "Content-Length non valido") from exc
+        if declared < 0:
+            raise ApiError(400, "INVALID_PAYLOAD", "Content-Length non valido")
+        if declared > max_bytes:
+            raise ApiError(429, "QUOTA_EXCEEDED", f"payload supera il limite di {max_bytes} byte")
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > max_bytes:
+            raise ApiError(429, "QUOTA_EXCEEDED", f"payload supera il limite di {max_bytes} byte")
+    body = bytes(buf)
+    request._body = body  # Starlette: eventuali `request.body()` successivi
     return body
+
+
+def _release_when_done(fut: "asyncio.Future[Any]", limiter: "ConcurrencyLimiter", sub: str) -> None:
+    """W11-14: lo slot di concorrenza segue la vita reale del thread, non la risposta."""
+
+    def _done(f: "asyncio.Future[Any]") -> None:
+        limiter.release(sub)
+        if not f.cancelled():
+            f.exception()  # consumata: niente "exception was never retrieved"
+
+    fut.add_done_callback(_done)
 
 
 def _parse_json_body(body: bytes) -> dict[str, Any]:
@@ -358,6 +391,7 @@ def create_op_app(ctx: ServerContext) -> Starlette:
         rid = _req_id(request)
         lease: LeaseClaims | None = None
         acquired = False
+        work: asyncio.Future[Any] | None = None
         try:
             _check_peer_from_scope(request, ctx, "op")
             lease = _authenticate_lease(request, ctx, is_write=is_write)
@@ -365,10 +399,14 @@ def create_op_app(ctx: ServerContext) -> Starlette:
                 return _error_response(429, "RATE_LIMITED", "limite richieste concorrenti superato", rid)
             acquired = True
             body = await _read_bounded_body(request)
-            status_code, payload = await asyncio.wait_for(
-                asyncio.to_thread(fn, request, lease, body, rid),
-                timeout=OP_TIMEOUT_SECONDS,
-            )
+            # La scadenza viaggia col contesto nel thread: la guardia pre-commit
+            # la rispetta anche dopo che il 503 di timeout è già partito.
+            token = REQUEST_DEADLINE.set(time.monotonic() + ctx.op_timeout_s)
+            try:
+                work = asyncio.ensure_future(asyncio.to_thread(fn, request, lease, body, rid))
+            finally:
+                REQUEST_DEADLINE.reset(token)
+            status_code, payload = await asyncio.wait_for(asyncio.shield(work), timeout=ctx.op_timeout_s)
             # Doppio controllo pre-ritorno (§3.4, W03)
             _recheck_before_return(ctx, lease, is_write=is_write)
             return JSONResponse(
@@ -383,7 +421,10 @@ def create_op_app(ctx: ServerContext) -> Starlette:
         except PermissionError:
             return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
         except AuthError as exc:
-            ctx.store.record_audit(
+            # In un thread: l'audit attende il lock SQLite di un eventuale
+            # scrittore lento e non deve mai fermare il loop (W11-14).
+            await asyncio.to_thread(
+                ctx.store.record_audit,
                 actor=lease.sub if lease else "anonymous",
                 peer_uid_role="paios-broker",
                 lease_id=lease.jti if lease else "",
@@ -400,7 +441,10 @@ def create_op_app(ctx: ServerContext) -> Starlette:
             return _error_response(503, "DEGRADED", "timeout operativo superato", rid)
         finally:
             if acquired and lease is not None:
-                ctx.limiter.release(lease.sub)
+                if work is not None and not work.done():
+                    _release_when_done(work, ctx.limiter, lease.sub)
+                else:
+                    ctx.limiter.release(lease.sub)
 
     async def post_memories(request: Request) -> JSONResponse:
         def _run(req: Request, lease: LeaseClaims, body: bytes, rid: str):
@@ -859,10 +903,10 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
     async def get_audit(request: Request) -> JSONResponse:
         rid = _req_id(request)
         try:
-            _auth_admin_request(request, b"", require_step_up=False)
+            await asyncio.to_thread(_auth_admin_request, request, b"", require_step_up=False)
             after_seq = int(request.query_params.get("after_seq", "0"))
             limit = int(request.query_params.get("limit", "200"))
-            events = ctx.store.pull_audit_events(after_seq=after_seq, limit=limit)
+            events = await asyncio.to_thread(ctx.store.pull_audit_events, after_seq=after_seq, limit=limit)
             return JSONResponse({"request_id": rid, "data": {"events": events, "count": len(events)}})
         except PermissionError:
             return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
@@ -879,8 +923,8 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
             # §5.4: il client non indica mai un percorso di export
             if any(k in data for k in ("path", "out", "output", "dir", "dest")):
                 raise ApiError(400, "INVALID_PAYLOAD", "il client non può specificare percorsi di export")
-            claims = _auth_admin_request(request, body, require_step_up=True)
-            manifest = ctx.store.admin_export(
+            claims = await asyncio.to_thread(_auth_admin_request, request, body, require_step_up=True)
+            manifest = await asyncio.to_thread(ctx.store.admin_export, 
                 actor=claims.sub, peer_uid_role="paios-supervisor", request_id=rid
             )
             return JSONResponse({"request_id": rid, "data": manifest})
@@ -896,8 +940,8 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
         try:
             body = await _read_bounded_body(request)
             data = _parse_json_body(body)
-            claims = _auth_admin_request(request, body, require_step_up=False)
-            res = ctx.store.admin_promote(
+            claims = await asyncio.to_thread(_auth_admin_request, request, body, require_step_up=False)
+            res = await asyncio.to_thread(ctx.store.admin_promote, 
                 uid=str(data.get("uid") or ""),
                 target_status=str(data.get("status") or "verified"),
                 target_sensitivity=data.get("sensitivity"),
@@ -917,8 +961,8 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
     async def get_tombstones(request: Request) -> JSONResponse:
         rid = _req_id(request)
         try:
-            _auth_admin_request(request, b"", require_step_up=False)
-            return JSONResponse({"request_id": rid, "data": ctx.store.admin_list_tombstones()})
+            await asyncio.to_thread(_auth_admin_request, request, b"", require_step_up=False)
+            return JSONResponse({"request_id": rid, "data": await asyncio.to_thread(ctx.store.admin_list_tombstones)})
         except PermissionError:
             return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
         except AuthError as exc:
@@ -929,8 +973,8 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
         uid = request.path_params["uid"]
         try:
             body = await _read_bounded_body(request)
-            claims = _auth_admin_request(request, body, require_step_up=True)
-            res = ctx.store.delete_memory(
+            claims = await asyncio.to_thread(_auth_admin_request, request, body, require_step_up=True)
+            res = await asyncio.to_thread(ctx.store.delete_memory, 
                 None, uid=uid, reason_code="admin_delete",
                 actor=claims.sub, peer_uid_role="paios-supervisor",
                 request_id=rid, is_admin=True,
@@ -947,8 +991,8 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
         rid = _req_id(request)
         uid = request.path_params["uid"]
         try:
-            _auth_admin_request(request, b"", require_step_up=False)
-            return JSONResponse({"request_id": rid, "data": ctx.store.admin_inspect_memory(uid)})
+            await asyncio.to_thread(_auth_admin_request, request, b"", require_step_up=False)
+            return JSONResponse({"request_id": rid, "data": await asyncio.to_thread(ctx.store.admin_inspect_memory, uid)})
         except PermissionError:
             return _error_response(403, "PEER_REJECTED", "peer UID non autorizzato", rid)
         except AuthError as exc:
@@ -961,8 +1005,8 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
         uid = request.path_params["uid"]
         try:
             body = await _read_bounded_body(request)
-            claims = _auth_admin_request(request, body, require_step_up=True)
-            res = ctx.store.admin_purge_tombstone(
+            claims = await asyncio.to_thread(_auth_admin_request, request, body, require_step_up=True)
+            res = await asyncio.to_thread(ctx.store.admin_purge_tombstone, 
                 uid=uid, actor=claims.sub, peer_uid_role="paios-supervisor", request_id=rid
             )
             return JSONResponse({"request_id": rid, "data": res})
@@ -977,8 +1021,8 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
         rid = _req_id(request)
         try:
             body = await _read_bounded_body(request)
-            claims = _auth_admin_request(request, body, require_step_up=True)
-            res = ctx.store.admin_compact_tombstone_log(
+            claims = await asyncio.to_thread(_auth_admin_request, request, body, require_step_up=True)
+            res = await asyncio.to_thread(ctx.store.admin_compact_tombstone_log, 
                 actor=claims.sub, peer_uid_role="paios-supervisor", request_id=rid
             )
             return JSONResponse({"request_id": rid, "data": res})
@@ -994,9 +1038,9 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
         try:
             body = await _read_bounded_body(request)
             data = _parse_json_body(body)
-            claims = _auth_admin_request(request, body, require_step_up=True)
+            claims = await asyncio.to_thread(_auth_admin_request, request, body, require_step_up=True)
             max_ver = int(data.get("max_versions_per_memory", 5))
-            res = ctx.store.admin_run_retention(
+            res = await asyncio.to_thread(ctx.store.admin_run_retention, 
                 actor=claims.sub,
                 peer_uid_role="paios-supervisor",
                 request_id=rid,

@@ -286,10 +286,12 @@ def test_w11_02_production_entry_point_requires_external_log(tmp_path, monkeypat
     args.tombstone_log = str(tmp_path / "svc" / "t.jsonl")
     ctx = build_server(config_from_args(args))
     assert ctx.store.integrity_status()["open"] is False
+    ctx.close_serve_lock()  # R2-03: un solo serve per brain, il riavvio arriva dopo
     # Con l'init esplicito si apre e il registro nasce con il suo header
     args.init_tombstone_log = True
     ctx = build_server(config_from_args(args))
     assert ctx.store.integrity_status()["open"] is True
+    ctx.close_serve_lock()
     assert TombstoneLog(tmp_path / "svc" / "t.jsonl").read()[0].startswith("tlog_")
 
     # Il registro dentro il brain è rifiutato (finirebbe nello snapshot)

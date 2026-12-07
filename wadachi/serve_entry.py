@@ -116,34 +116,82 @@ def validate_config(cfg: ServeConfig) -> None:
             raise ServeConfigError(f"in produzione sono obbligatori: {', '.join(missing)} (§2.1)")
 
 
+SERVE_LOCK_NAME = ".serve.lock"
+
+
+class ServeLockError(ServeConfigError):
+    """Un altro `wadachi serve` tiene già questo brain: un solo writer per brain (R2-03)."""
+
+
+def acquire_serve_lock(brain_dir: Path) -> int:
+    """`flock(LOCK_EX|LOCK_NB)` su `brain_dir/.serve.lock`; restituisce il descrittore.
+
+    Va preso prima di qualunque apertura del brain (migrazioni, recovery del
+    journal, gate): due processi non devono mai recuperare né scrivere lo
+    stesso brain insieme. Il kernel rilascia il lock alla morte del processo,
+    anche con `kill -9`, quindi un riavvio dopo un crash non resta bloccato.
+    """
+    import fcntl
+
+    brain_dir.mkdir(parents=True, exist_ok=True)
+    path = brain_dir / SERVE_LOCK_NAME
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise ServeLockError(f"impossibile aprire il lock del brain {path}: {exc}") from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise ServeLockError(
+            f"un altro `wadachi serve` tiene già il brain {brain_dir} ({SERVE_LOCK_NAME}): "
+            "avvio rifiutato, un solo writer per brain"
+        ) from None
+    except OSError as exc:
+        os.close(fd)
+        raise ServeLockError(f"lock del brain non acquisibile su {path}: {exc}") from exc
+    return fd
+
+
 def build_server(cfg: ServeConfig):
-    """Costruisce store + contesto. Il gate di integrità gira dentro `ServerStore`."""
+    """Costruisce store + contesto. Il gate di integrità gira dentro `ServerStore`.
+
+    Ordine (R2-03): configurazione → lock del brain → store (migrazioni,
+    recovery, gate) → keyring. Il lock resta nel `ServerContext` per tutta la
+    vita del servizio.
+    """
     from wadachi.auth import KeyringError, load_keyring_pair
     from wadachi.http_server import ServerContext
     from wadachi.server_store import ServerStore
 
     validate_config(cfg)
-    sstore = ServerStore(
-        cfg.brain_dir,
-        strict_broker=cfg.strict,
-        tombstone_log_path=cfg.tombstone_log,
-        tombstone_log_init=cfg.init_tombstone_log,
-    )
+    lock_fd = acquire_serve_lock(cfg.brain_dir)
     try:
-        bk, sk = load_keyring_pair(cfg.broker_keyring, cfg.sovereign_keyring, production=cfg.production)
-    except KeyringError:
-        sstore.force_emergency_stop_on_keyring_error()
+        sstore = ServerStore(
+            cfg.brain_dir,
+            strict_broker=cfg.strict,
+            tombstone_log_path=cfg.tombstone_log,
+            tombstone_log_init=cfg.init_tombstone_log,
+        )
+        try:
+            bk, sk = load_keyring_pair(cfg.broker_keyring, cfg.sovereign_keyring, production=cfg.production)
+        except KeyringError:
+            sstore.force_emergency_stop_on_keyring_error()
+            raise
+        return ServerContext(
+            sstore,
+            broker_keyring=bk,
+            sovereign_keyring=sk,
+            broker_keyring_path=cfg.broker_keyring,
+            sovereign_keyring_path=cfg.sovereign_keyring,
+            allowed_op_uid=cfg.op_uid,
+            allowed_admin_uid=cfg.admin_uid,
+            production=cfg.production,
+            serve_lock_fd=lock_fd,
+        )
+    except BaseException:
+        os.close(lock_fd)
         raise
-    return ServerContext(
-        sstore,
-        broker_keyring=bk,
-        sovereign_keyring=sk,
-        broker_keyring_path=cfg.broker_keyring,
-        sovereign_keyring_path=cfg.sovereign_keyring,
-        allowed_op_uid=cfg.op_uid,
-        allowed_admin_uid=cfg.admin_uid,
-        production=cfg.production,
-    )
 
 
 def serve_main(args, *, default_brain: Path | None = None) -> int:
@@ -152,6 +200,7 @@ def serve_main(args, *, default_brain: Path | None = None) -> int:
 
     from wadachi.auth import KeyringError
     from wadachi.http_server import run_dual_server
+    from wadachi.uds_layout import UdsLayoutError
 
     try:
         cfg = config_from_args(args, default_brain=default_brain)
@@ -168,17 +217,24 @@ def serve_main(args, *, default_brain: Path | None = None) -> int:
         # piano operativo resta 503 finché il gate non si apre a un nuovo avvio.
         for reason in st["reasons"]:
             print(f"  ! gate di integrità chiuso: {reason}", file=sys.stderr)
-    asyncio.run(
-        run_dual_server(
-            ctx,
-            op_socket=cfg.op_socket,
-            admin_socket=cfg.admin_socket,
-            dev_tcp=cfg.dev_tcp,
-            dev_admin_tcp=cfg.dev_admin_tcp,
-            op_gid=cfg.op_gid,
-            admin_gid=cfg.admin_gid,
-            service_uid=cfg.service_uid,
-            production=cfg.production,
+    try:
+        asyncio.run(
+            run_dual_server(
+                ctx,
+                op_socket=cfg.op_socket,
+                admin_socket=cfg.admin_socket,
+                dev_tcp=cfg.dev_tcp,
+                dev_admin_tcp=cfg.dev_admin_tcp,
+                op_gid=cfg.op_gid,
+                admin_gid=cfg.admin_gid,
+                service_uid=cfg.service_uid,
+                production=cfg.production,
+            )
         )
-    )
+    except UdsLayoutError as exc:
+        # §2.1.2: layout o socket non conformi → il servizio non parte
+        print(f"  ✗ {exc}", file=sys.stderr)
+        return 1
+    finally:
+        ctx.close_serve_lock()
     return 0

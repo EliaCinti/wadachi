@@ -121,7 +121,33 @@ def validate_layout(
     return real_op, real_admin
 
 
-def _prepare_socket_path(path: Path, service_uid: int) -> None:
+def _socket_is_stale(path: Path) -> bool:
+    """`connect()` non bloccante: solo `ECONNREFUSED` prova che nessuno ascolta.
+
+    Connessione accettata, in corso o coda piena → listener attivo. `ENOENT`
+    → il file è sparito nel frattempo (nulla da rimuovere). Qualunque altro
+    errore lascia lo stato indeterminato, e nel dubbio non si rimuove niente.
+    """
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.setblocking(False)
+    try:
+        probe.connect(str(path))
+    except ConnectionRefusedError:
+        return True
+    except FileNotFoundError:
+        return False
+    except (BlockingIOError, InterruptedError):
+        _fail(f"socket preesistente con un listener attivo: {path}")
+    except OSError as exc:
+        _fail(f"stato del socket preesistente non determinabile ({exc.strerror}): {path}")
+    finally:
+        probe.close()
+    _fail(f"socket preesistente con un listener attivo: {path}")
+    return False  # pragma: no cover - _fail solleva sempre
+
+
+def _prepare_socket_path(path: Path, service_uid: int, group_gid: int) -> None:
+    """Un socket preesistente si rimuove solo se è nostro, del piano giusto e obsoleto (R2-03)."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -130,9 +156,12 @@ def _prepare_socket_path(path: Path, service_uid: int) -> None:
         _fail(f"percorso socket occupato da un file non socket: {path}")
     if st.st_uid != service_uid:
         _fail(f"socket preesistente di un altro owner ({st.st_uid}): {path}")
+    if st.st_gid != group_gid:
+        _fail(f"socket preesistente con gruppo inatteso ({st.st_gid} != {group_gid}): {path}")
     if stat.S_IMODE(st.st_mode) != SOCKET_MODE:
         _fail(f"socket preesistente con modo inatteso ({oct(stat.S_IMODE(st.st_mode))}): {path}")
-    path.unlink()
+    if _socket_is_stale(path):
+        path.unlink()
 
 
 def bind_plane_socket(
@@ -144,7 +173,7 @@ def bind_plane_socket(
 ) -> socket.socket:
     """Bind del socket del piano con verifica prima e dopo. Chiude e rimuove se il controllo fallisce."""
     path = real_dir / spec.socket_path.name
-    _prepare_socket_path(path, service_uid)
+    _prepare_socket_path(path, service_uid, spec.group_gid)
     s = sock or socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     # umask di processo: siamo all'avvio, prima di servire, nessun altro thread crea file
     old = os.umask(0o117)

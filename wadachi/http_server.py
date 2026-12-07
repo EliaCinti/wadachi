@@ -243,8 +243,11 @@ class ServerContext:
         pre_response_hook: Callable[[LeaseClaims], None] | None = None,
         op_timeout_s: float = OP_TIMEOUT_SECONDS,
         production: bool = False,
+        serve_lock_fd: int | None = None,
     ):
         self.store = server_store
+        # R2-03: descrittore del flock sul brain, tenuto aperto per tutta la vita di `serve`
+        self.serve_lock_fd = serve_lock_fd
         # La coppia di ring si pubblica sempre insieme (W11-09)
         self._keyrings: tuple[Ed25519Keyring, Ed25519Keyring] = (broker_keyring, sovereign_keyring)
         self.production = production
@@ -256,6 +259,12 @@ class ServerContext:
         # Hook deterministico per testare revoche in-flight (W03) prima della serializzazione
         self.pre_response_hook = pre_response_hook
         self.op_timeout_s = float(op_timeout_s)
+
+    def close_serve_lock(self) -> None:
+        """Rilascia il lock del brain (alla fine di `serve`; il kernel lo fa comunque all'uscita)."""
+        fd, self.serve_lock_fd = self.serve_lock_fd, None
+        if fd is not None:
+            os.close(fd)
 
     @property
     def broker_keyring(self) -> Ed25519Keyring:

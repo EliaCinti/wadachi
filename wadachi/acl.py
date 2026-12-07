@@ -163,6 +163,31 @@ def intersect_scope(
     return effective
 
 
+def effective_label(grant: "Grant", requested: str | None, current: str | None = None) -> str:
+    """§4.2.3: un'unica regola di etichetta per create, patch e desk (W11-11).
+
+    - minimo = `max_sensitivity` del grant usato per scrivere (high-water mark):
+      un agente non etichetta mai un dato sotto il proprio livello di accesso;
+    - un record esistente non scende mai sotto la sua etichetta attuale
+      (abbassare è solo admin, §4.2.4);
+    - il chiamante può solo chiedere un livello più alto.
+    """
+    floor = grant.max_sensitivity
+    if requested is not None:
+        if requested not in VALID_SENSITIVITIES:
+            raise ValueError(f"sensibilità non valida: {requested!r}")
+        if SENSITIVITY_ORDER[requested] < SENSITIVITY_ORDER[floor]:
+            raise PermissionError("downgrade di sensibilità vietato sul piano operativo (high-water mark)")
+        if current is not None and SENSITIVITY_ORDER[requested] < SENSITIVITY_ORDER[current]:
+            raise PermissionError("downgrade di sensibilità richiede canale admin")
+        label = requested
+    else:
+        label = floor
+    if current is not None and SENSITIVITY_ORDER[current] > SENSITIVITY_ORDER[label]:
+        label = current
+    return label
+
+
 def resolve_write_policy(
     *,
     grant: Grant,
@@ -188,16 +213,7 @@ def resolve_write_policy(
         raise PermissionError("capability write o propose richiesta")
 
     # 1. Sensibilità high-water mark (§4.2.3)
-    if requested_sensitivity is None:
-        eff_sens = grant.max_sensitivity
-    else:
-        if requested_sensitivity not in VALID_SENSITIVITIES:
-            raise ValueError(f"sensibilità non valida: {requested_sensitivity!r}")
-        if SENSITIVITY_ORDER[requested_sensitivity] < SENSITIVITY_ORDER[grant.max_sensitivity]:
-            raise PermissionError(
-                "downgrade di sensibilità vietato sul piano operativo (high-water mark)"
-            )
-        eff_sens = requested_sensitivity
+    eff_sens = effective_label(grant, requested_sensitivity)
 
     # 2. Origine epistemica (§4.3)
     eff_origin = requested_origin or ("observed" if has_write else "inferred")

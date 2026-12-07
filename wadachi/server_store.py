@@ -38,6 +38,7 @@ from typing import Any
 import numpy as np
 
 from wadachi.acl import (
+    effective_label,
     DATA_BLOCK_END,
     DATA_BLOCK_START,
     Grant,
@@ -1269,13 +1270,23 @@ class ServerStore:
             return None
         if row["body_digest"] != body_digest:
             raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key riusata con payload diverso")
-        # §5.3: ri-autorizza la risposta salvata con il lease corrente
-        ns = row["namespace"]
-        sens = row["sensitivity"]
+        # §5.3 (W11-11): ri-autorizza la risposta salvata con il lease corrente
+        # sullo stato ATTUALE dell'oggetto (etichetta alzata, cancellazione,
+        # cambio di namespace), non sull'etichetta registrata al primo invio.
         grants_by_ns = {g.namespace: g for g in lease.grants}
-        g = grants_by_ns.get(ns)
-        if g is None or not (g.allows("propose", sens) or g.allows("write", sens) or g.allows("read", sens)):
-            raise ApiError(403, "ACL_DENIED", "scope del lease non copre più la risposta idempotente")
+        obj = row["object_uid"]
+        if obj:
+            if self._fetch_visible_memory_row(conn, obj, lease, required_cap="read") is None:
+                desk = conn.execute(
+                    "SELECT namespace, sensitivity FROM desk_meta WHERE uid = ?", (obj,)
+                ).fetchone()
+                g = grants_by_ns.get(desk["namespace"]) if desk is not None else None
+                if g is None or not g.allows("read", desk["sensitivity"]):
+                    raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
+        else:
+            g = grants_by_ns.get(row["namespace"])
+            if g is None or not g.allows("read", row["sensitivity"]):
+                raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
         return int(row["status_code"]), json.loads(row["response_json"])
 
     # ── Quote disco (§5.4 / D6) ───────────────────────────────
@@ -1645,15 +1656,15 @@ class ServerStore:
                     )
                     raise ApiError(403, "ACL_DENIED", "record verified non modificabile dal piano operativo")
 
-                # §4.2: nessun downgrade di sensibilità
-                eff_sens = row["sensitivity"]
-                if "sensitivity" in payload and payload["sensitivity"] is not None:
-                    req_s = payload["sensitivity"]
-                    if req_s not in VALID_SENSITIVITIES:
-                        raise ApiError(400, "INVALID_PAYLOAD", f"sensibilità non valida: {req_s!r}")
-                    if SENSITIVITY_ORDER[req_s] < SENSITIVITY_ORDER[row["sensitivity"]]:
-                        raise ApiError(403, "ACL_DENIED", "downgrade di sensibilità richiede canale admin")
-                    eff_sens = req_s
+                # §4.2.3 (W11-11): stessa regola della creazione. Il nuovo contenuto
+                # è scritto con questo grant: l'etichetta non scende sotto il suo
+                # max_sensitivity, né sotto quella attuale del record.
+                try:
+                    eff_sens = effective_label(grant, payload.get("sensitivity"), current=row["sensitivity"])
+                except ValueError as exc:
+                    raise ApiError(400, "INVALID_PAYLOAD", str(exc)) from exc
+                except PermissionError as exc:
+                    raise ApiError(403, "ACL_DENIED", str(exc)) from exc
 
                 # Precondizione OCC (§5.2)
                 if row["revision"] != exp_rev:
@@ -2399,20 +2410,31 @@ class ServerStore:
 
                 now = _utcnow()
                 if existing is not None:
+                    # W11-11: visibilità del desk PRIMA del CAS (§5.2: 404 prima di 409).
+                    # Un desk di un altro namespace che mappa sullo stesso progetto, o
+                    # con etichetta oltre il grant, per questo lease non esiste.
+                    if existing["namespace"] != ns or not (
+                        grant.allows("write", existing["sensitivity"])
+                        or grant.allows("propose", existing["sensitivity"])
+                    ):
+                        raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
                     if exp_rev is None or existing["revision"] != exp_rev:
-                        extra = {"current_revision": existing["revision"]} if grant.allows("read", existing["sensitivity"]) else {}
-                        raise ApiError(409, "REVISION_CONFLICT", "expected_revision handoff non corrisponde", extra=extra)
+                        raise ApiError(
+                            409, "REVISION_CONFLICT", "expected_revision handoff non corrisponde",
+                            extra={"current_revision": existing["revision"]},
+                        )
                     new_rev = existing["revision"] + 1
                     uid = existing["uid"]
+                    desk_label = effective_label(grant, None, current=existing["sensitivity"])
                     conn.execute(
                         """UPDATE desk_meta
                            SET revision = ?, task_id = ?, from_runtime = ?, recipient = ?,
-                               state = ?, artifact_refs = ?, limits = ?
+                               state = ?, artifact_refs = ?, limits = ?, sensitivity = ?
                            WHERE project = ? AND slug = ?""",
                         (
                             new_rev, str(payload.get("task_id") or lease.task_id),
                             from_runtime, recipient, outcome or state,
-                            json.dumps(artifact_refs), json.dumps(limits), project, slug,
+                            json.dumps(artifact_refs), json.dumps(limits), desk_label, project, slug,
                         ),
                     )
                     conn.execute(
@@ -2422,7 +2444,8 @@ class ServerStore:
                     status_code = 200
                 else:
                     if exp_rev is not None and exp_rev != 0:
-                        raise ApiError(409, "REVISION_CONFLICT", "handoff non esiste ancora")
+                        # Inesistente e invisibile sono indistinguibili (§5.2 anti-oracle)
+                        raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
                     uid = uuid7()
                     new_rev = 1
                     rel = f"desks/{project}/{slug}.md"
@@ -2454,9 +2477,10 @@ class ServerStore:
                             str(payload.get("task_id") or lease.task_id),
                             from_runtime, recipient, outcome or state,
                             json.dumps(artifact_refs), json.dumps(limits),
-                            grant.max_sensitivity,
+                            effective_label(grant, None),
                         ),
                     )
+                    desk_label = effective_label(grant, None)
                     status_code = 201
 
                 envelope = {
@@ -2486,7 +2510,7 @@ class ServerStore:
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         eff_key, body_digest, status_code, json.dumps(envelope, ensure_ascii=False),
-                        ns, grant.max_sensitivity, uid, int(time.time()) + IDEMPOTENCY_TTL_SECONDS,
+                        ns, desk_label, uid, int(time.time()) + IDEMPOTENCY_TTL_SECONDS,
                     ),
                 )
                 self._append_audit_in_tx(

@@ -884,27 +884,23 @@ class ServerStore:
         now: float | None = None,
         now_mono: float | None = None,
     ) -> None:
-        """Passi 7–9 di §3.2 + doppio controllo pre-ritorno §3.4 (`W03`, `W25`)."""
+        """Passi 7–9 di §3.2 + precedenza globale EMERGENCY_STOP (§3.5–3.6, R2-05) + doppio controllo §3.4."""
         ts = time.time() if now is None else float(now)
         with self._state_lock:
-            # 1. Stato di sistema (verifica prima o insieme alla revoca)
             st = self.current_effective_state(now_mono=now_mono)
+            # 1. EMERGENCY_STOP: precedenza globale su tutto il piano operativo (§3.5, §3.6 p.3)
             if st == "EMERGENCY_STOP":
                 raise ApiError(503, "EMERGENCY_STOP_ACTIVE", "sistema in EMERGENCY_STOP")
-            if st.startswith("DEGRADED"):
-                raise ApiError(503, "DEGRADED", f"sistema degradato: {st}")
-            if st == "FROZEN" and is_write:
-                raise ApiError(503, "FROZEN", "sistema in sola lettura (FROZEN)")
 
-            # 2. Scadenza temporale (anche per controlli in-flight)
+            # 2. Scadenza temporale in volo (estensione passo 6 su controlli pre-ritorno / streaming)
             if ts >= lease.exp + 30:
                 raise AuthError("LEASE_REVOKED", "lease scaduto", 401)
 
-            # 3. Epoch monotono (§3.3)
+            # 3. Passo 7 (§3.2): epoch monotono (§3.3)
             if lease.epoch < self._min_valid_epoch:
                 raise AuthError("LEASE_REVOKED", "epoch del lease superato", 401)
 
-            # 4. Revoche esplicite (lease_id, principal, task_id con iat <= revoked_at)
+            # 4. Passo 8 (§3.2): revoche esplicite (lease_id, principal, task_id con iat <= revoked_at)
             if lease.jti in self._revoked_leases_ram:
                 raise AuthError("LEASE_REVOKED", "lease revocato", 401)
             p_rev = self._revoked_principals_ram.get(lease.sub)
@@ -913,6 +909,12 @@ class ServerStore:
             t_rev = self._revoked_tasks_ram.get(lease.task_id)
             if t_rev is not None and lease.iat <= t_rev[0]:
                 raise AuthError("LEASE_REVOKED", "task revocato", 401)
+
+            # 5. Passo 9 (§3.2): stato di sistema compatibile con l'operazione (§3.5)
+            if st.startswith("DEGRADED"):
+                raise ApiError(503, "DEGRADED", f"sistema degradato: {st}")
+            if st == "FROZEN" and is_write:
+                raise ApiError(503, "FROZEN", "sistema in sola lettura (FROZEN)")
 
     # ── Piano di controllo (W11-05/06/07/14) ──────────────────
     #

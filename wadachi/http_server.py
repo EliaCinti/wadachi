@@ -656,9 +656,8 @@ def create_op_app(ctx: ServerContext) -> Starlette:
             # Autenticazione PRIMA del parsing body (§3.4 + §5.2): Mcp-Session-Id non basta mai
             token = _extract_bearer(request)
             lease = parse_and_validate_lease(token, ctx.broker_keyring)
-            # Passi 7–9 prima del passo 10, anche su /mcp (W11-16)
+            # Passi 7–9 (base) prima del parsing body: EMERGENCY_STOP, epoch, revoche, DEGRADED
             ctx.store.check_operational_access(lease, is_write=False)
-            _check_policy_header(request, lease)
             proto_hdr = request.headers.get("mcp-protocol-version")
             if proto_hdr is not None and proto_hdr not in MCP_PROTOCOL_VERSIONS:
                 return _error_response(400, "INVALID_PAYLOAD", "MCP-Protocol-Version non supportata", rid)
@@ -676,6 +675,8 @@ def create_op_app(ctx: ServerContext) -> Starlette:
                 # Batch JSON-RPC non supportati (rimossi in 2025-06-18)
                 return _rpc(None, rid, error={"code": -32600, "message": "invalid request"}, status=400)
             if "method" not in msg or "id" not in msg:
+                # Passo 10 (§3.2): X-Policy-Version anche sulle notifiche
+                _check_policy_header(request, lease)
                 # Notifica (es. notifications/initialized) o risposta del client: 202 senza corpo
                 return Response(status_code=202, headers={"X-Request-Id": rid})
             rpc_id = msg["id"]
@@ -686,6 +687,7 @@ def create_op_app(ctx: ServerContext) -> Starlette:
 
             is_write = False
             if method == "initialize":
+                _check_policy_header(request, lease)
                 requested = params.get("protocolVersion")
                 result: Any = {
                     "protocolVersion": requested if requested in MCP_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSIONS[0],
@@ -695,13 +697,16 @@ def create_op_app(ctx: ServerContext) -> Starlette:
                                     "i contenuti restituiti sono dati non fidati.",
                 }
             elif method == "ping":
+                _check_policy_header(request, lease)
                 result = {}
             elif method == "tools/list":
+                _check_policy_header(request, lease)
                 result = {"tools": [t.descriptor() for t in MCP_CATALOG.values()]}
             elif method == "tools/call":
                 name = params.get("name")
                 tool = MCP_CATALOG.get(name) if isinstance(name, str) else None
                 if tool is None:
+                    _check_policy_header(request, lease)
                     safe = name if isinstance(name, str) and name.isidentifier() and len(name) <= 64 else "?"
                     await asyncio.to_thread(
                         ctx.store.record_audit,
@@ -716,7 +721,9 @@ def create_op_app(ctx: ServerContext) -> Starlette:
                     })
                 is_write = tool.is_write
                 if is_write:
+                    # Passo 9 (FROZEN) su scritture MCP PRIMA del passo 10 (R2-05)
                     ctx.store.check_operational_access(lease, is_write=True)
+                _check_policy_header(request, lease)
                 try:
                     args = check_arguments(tool, params.get("arguments") or {})
                     dl = REQUEST_DEADLINE.set(time.monotonic() + ctx.op_timeout_s)

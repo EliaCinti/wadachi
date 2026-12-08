@@ -391,3 +391,80 @@ def test_exact_timestamp_equality_accepts_equivalent_utc_and_rejects_subsecond_d
         headers=_bearer(_sign_raw(h.sovereign_key, stop_ok, typ="paios-emergency-stop+jwt")),
     ).status_code == 200
     assert h.store.current_effective_state() == "EMERGENCY_STOP"
+
+
+# ── R4-03: precisione esatta RFC 3339 oltre il microsecondo (nanosecondi) ──
+
+def test_exact_timestamp_equality_preserves_nanosecond_precision(tmp_path):
+    """R4-03: nessun troncamento a microsecondi — `.000000000Z` coincide col secondo intero,
+    mentre `.000000001Z` (1 ns) o `.0000001Z` (100 ns) è rifiutato con 400 INVALID_PAYLOAD."""
+    from datetime import datetime, timezone
+
+    from wadachi.auth import AuthError, extract_signed_command
+
+    t0 = 1796544000  # 2026-12-06T08:00:00Z
+    dt_utc = datetime.fromtimestamp(t0, tz=timezone.utc)
+    dt_plus1 = datetime.fromtimestamp(t0 + 3600, tz=timezone.utc)
+
+    base_hb = {
+        "iss": "paios-sovereign", "aud": "wadachi-admin", "sub": "paios-supervisor",
+        "iat": t0, "nbf": t0, "exp": t0 + 60,
+        "seq": 1, "state": "RUNNING", "min_valid_epoch": 1, "policy_version": "pol-1",
+    }
+
+    # Zeri esatti ai nanosecondi e offset equivalente → accettati
+    for ok_val in (
+        dt_utc.strftime("%Y-%m-%dT%H:%M:%S.000000000Z"),
+        dt_utc.strftime("%Y-%m-%dT%H:%M:%S.000000000000Z"),
+        dt_plus1.strftime("%Y-%m-%dT%H:%M:%S.000000000+01:00"),
+    ):
+        cmd = extract_signed_command({**base_hb, "issued_at": ok_val}, "heartbeat")
+        assert cmd["issued_at"] == ok_val
+
+    # Qualsiasi frazione non nulla (1 ns, 100 ns, 1 ps, anche con offset) → 400
+    for bad_val in (
+        dt_utc.strftime("%Y-%m-%dT%H:%M:%S.000000001Z"),
+        dt_utc.strftime("%Y-%m-%dT%H:%M:%S.0000001Z"),
+        dt_utc.strftime("%Y-%m-%dT%H:%M:%S.000000000001Z"),
+        dt_plus1.strftime("%Y-%m-%dT%H:%M:%S.000000001+01:00"),
+        "2026-02-30T08:00:00.000000000Z",
+    ):
+        with pytest.raises(AuthError) as ei:
+            extract_signed_command({**base_hb, "issued_at": bad_val}, "heartbeat")
+        assert ei.value.status_code == 400
+
+    # STOP con clock sfasato (-1h): 1 ns di drift rifiutato (400), `.000000000Z` accettato (200)
+    h = ServerHarness(tmp_path)
+    ad = TestClient(h.admin_app)
+    t_past = int(time.time()) - 3600
+    t_past_exp = t_past + 60
+    dt_p = datetime.fromtimestamp(t_past, tz=timezone.utc)
+    dt_pe = datetime.fromtimestamp(t_past_exp, tz=timezone.utc)
+
+    stop_ns_bad = {
+        "iss": "paios-sovereign", "aud": "wadachi-admin", "sub": "paios-sovereign",
+        "iat": t_past, "exp": t_past_exp,
+        "stop_id": "stop_ns_bad", "nonce": "n_ns_bad",
+        "issued_at": dt_p.strftime("%Y-%m-%dT%H:%M:%S.000000001Z"),
+        "expires_at": dt_pe.strftime("%Y-%m-%dT%H:%M:%S.000000000Z"),
+        "reason": "ns_drift",
+    }
+    assert ad.post(
+        "/v1/internal/emergency-stop",
+        headers=_bearer(_sign_raw(h.sovereign_key, stop_ns_bad, typ="paios-emergency-stop+jwt")),
+    ).status_code == 400
+    assert h.store.current_effective_state() == "RUNNING"
+
+    stop_ns_ok = {
+        "iss": "paios-sovereign", "aud": "wadachi-admin", "sub": "paios-sovereign",
+        "iat": t_past, "exp": t_past_exp,
+        "stop_id": "stop_ns_ok", "nonce": "n_ns_ok",
+        "issued_at": dt_p.strftime("%Y-%m-%dT%H:%M:%S.000000000Z"),
+        "expires_at": dt_pe.strftime("%Y-%m-%dT%H:%M:%S.000000000Z"),
+        "reason": "ns_exact",
+    }
+    assert ad.post(
+        "/v1/internal/emergency-stop",
+        headers=_bearer(_sign_raw(h.sovereign_key, stop_ns_ok, typ="paios-emergency-stop+jwt")),
+    ).status_code == 200
+    assert h.store.current_effective_state() == "EMERGENCY_STOP"

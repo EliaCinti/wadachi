@@ -18,8 +18,13 @@ Implementa:
 from __future__ import annotations
 
 import json
+import math
+import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -474,35 +479,45 @@ COMMAND_REQUIRED: dict[str, frozenset[str]] = {
 }
 
 
-def _as_exact_epoch(value: Any, field: str):
-    """R3-02: converte un istante in `Decimal` esatto (secondi da epoch UTC) senza troncare.
+_RFC3339_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|z|[+-]\d{2}:\d{2})$"
+)
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _as_exact_epoch(value: Any, field: str) -> Fraction:
+    """R3-02 / R4-03: converte un istante in `Fraction` esatto (secondi da epoch UTC) senza troncare.
 
     Accetta:
       - `int` (non `bool`)
       - `float` finito (conservando la parte frazionaria per rilevare drift sub-secondo)
-      - stringa RFC 3339 / ISO-8601 con timezone esplicita (`Z` o offset `±HH:MM`)
+      - stringa RFC 3339 con timezone esplicita (`Z`/`z` o offset `±HH:MM`) e frazione
+        decimale di lunghezza arbitraria (ms, µs, ns, ...) senza mai passare attraverso
+        `datetime.microseconds`.
     """
-    import math
-    from datetime import datetime, timedelta, timezone
-    from decimal import Decimal
-
     if isinstance(value, bool):
         raise AuthError("INVALID_PAYLOAD", f"{field} non è un istante valido", 400)
     if isinstance(value, int):
-        return Decimal(value)
+        return Fraction(value)
     if isinstance(value, float):
         if not math.isfinite(value):
             raise AuthError("INVALID_PAYLOAD", f"{field} non è un istante finito", 400)
-        return Decimal(str(value))
-    if isinstance(value, str) and value:
-        try:
-            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            dt = None
-        if dt is not None and dt.tzinfo is not None:
-            delta = dt.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
-            whole_secs = int(delta // timedelta(seconds=1))
-            return Decimal(whole_secs) + Decimal(delta.microseconds) / Decimal(1_000_000)
+        return Fraction(Decimal(str(value)))
+    if isinstance(value, str) and value and len(value) <= 64:
+        m = _RFC3339_RE.match(value)
+        if m is not None:
+            date_part, time_part, frac_part, tz_part = m.groups()
+            tz_norm = "+00:00" if tz_part in ("Z", "z") else tz_part
+            try:
+                dt = datetime.fromisoformat(f"{date_part}T{time_part}{tz_norm}")
+            except ValueError:
+                dt = None
+            if dt is not None and dt.tzinfo is not None:
+                delta = dt.astimezone(timezone.utc) - _EPOCH_UTC
+                whole_secs = int(delta // timedelta(seconds=1))
+                if not frac_part:
+                    return Fraction(whole_secs)
+                return Fraction(whole_secs) + Fraction(int(frac_part), 10 ** len(frac_part))
     raise AuthError("INVALID_PAYLOAD", f"{field} non è un istante valido", 400)
 
 

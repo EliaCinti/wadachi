@@ -1,0 +1,49 @@
+SHA: a1ab175884f7c4dfbf7729d28d064fa2f7326bc4
+DATE: 2026-12-08T16:37:42Z
+PROBES: r2 + r3 + r4 + r5 + r6
+---
+============================= test session starts ==============================
+platform darwin -- Python 3.14.2, pytest-9.1.1, pluggy-1.6.0 -- /Volumes/ExtremeSSD/wadachi/venv/bin/python
+cachedir: .pytest_cache
+rootdir: /Volumes/ExtremeSSD/home_server_agentico/docs/audit
+plugins: anyio-4.14.2
+collecting ... collected 30 items
+
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/test_history_policy.py::test_historical_visibility_requires_known_label[restricted-True] PASSED [  3%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/test_history_policy.py::test_historical_visibility_requires_known_label[excluded-False] PASSED [  6%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/test_history_policy.py::test_historical_visibility_requires_known_label[None-False] PASSED [ 10%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/test_stream_boundary.py::test_signed_revocation_between_asgi_frames[baseline] PASSED [ 13%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/test_stream_boundary.py::test_signed_revocation_between_asgi_frames[revoca] PASSED [ 16%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r3/test_legacy_writer.py::test_acknowledged_legacy_write_survives_reopen[patch] PASSED [ 20%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r3/test_legacy_writer.py::test_acknowledged_legacy_write_survives_reopen[promote] PASSED [ 23%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r3/test_wire_contract.py::test_policy_mismatch_precedes_method_result[ping-400] PASSED [ 26%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r3/test_wire_contract.py::test_policy_mismatch_precedes_method_result[review/unsupported-400] PASSED [ 30%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r3/test_wire_contract.py::test_application_time_agrees_exactly_with_signed_time PASSED [ 33%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r3/test_writer_lifetime.py::test_writer_lock_lasts_until_child_exits PASSED [ 36%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r4/test_review_boundaries.py::test_sqlite_error_completing_journal PASSED [ 40%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r4/test_review_boundaries.py::test_backfill_respects_existing_digest PASSED [ 43%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r4/test_review_boundaries.py::test_patch_preserves_history_before_replacement PASSED [ 46%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r4/test_review_boundaries.py::test_rfc3339_nanos_against_whole_signed_second[000000000] PASSED [ 50%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r4/test_review_boundaries.py::test_rfc3339_nanos_against_whole_signed_second[000000001] PASSED [ 53%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r5/test_projection_recovery.py::test_restore_original_projection[semplice] PASSED [ 56%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r5/test_projection_recovery.py::test_restore_original_projection[markdown-indentato] PASSED [ 60%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r5/test_projection_recovery.py::test_restore_original_projection[crlf] PASSED [ 63%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r5/test_projection_recovery.py::test_restore_original_projection[newline-finale] PASSED [ 66%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r5/test_projection_recovery.py::test_restore_existing_index_matches_known_digest PASSED [ 70%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r6/test_restore_readers.py::test_restore_exposes_only_current_revision[get-corrente] PASSED [ 73%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r6/test_restore_readers.py::test_restore_exposes_only_current_revision[get-precedente] PASSED [ 76%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r6/test_restore_readers.py::test_restore_exposes_only_current_revision[get-assente] PASSED [ 80%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r6/test_restore_readers.py::test_restore_exposes_only_current_revision[inspect-corrente] PASSED [ 83%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r6/test_restore_readers.py::test_restore_exposes_only_current_revision[inspect-precedente] PASSED [ 86%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r6/test_restore_readers.py::test_restore_exposes_only_current_revision[inspect-assente] PASSED [ 90%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r6/test_restore_readers.py::test_restore_exposes_only_current_revision[export-corrente] PASSED [ 93%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r6/test_restore_readers.py::test_restore_exposes_only_current_revision[export-precedente] PASSED [ 96%]
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r6/test_restore_readers.py::test_restore_exposes_only_current_revision[export-assente] PASSED [100%]
+
+=============================== warnings summary ===============================
+../../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r3/test_legacy_writer.py:6
+  /Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-08-w-p1-1-r3/test_legacy_writer.py:6: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 30 passed, 1 warning in 0.60s =========================

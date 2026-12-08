@@ -249,7 +249,7 @@ def test_sqlite_error_in_finalize_and_persist_gate_still_closes_in_memory_gate(t
     """R4-01: anche se falliscono sia la finalizzazione SQLite sia `_persist_gate()`,
     la risposta resta 503 DEGRADED (committed=True, tx_id) e il gate in memoria si chiude."""
     h = ServerHarness(tmp_path)
-    lease = h.make_lease(grants=[{
+    lease = h.make_lease(task_id="task_1", grants=[{
         "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
     }])
     hdrs = {"Authorization": f"Bearer {lease}"}
@@ -403,7 +403,7 @@ def test_legitimately_empty_document_distinguished_from_missing_source(tmp_path)
     from wadachi.mdio import parse_memory_file
 
     h = ServerHarness(tmp_path)
-    lease = h.make_lease(grants=[{
+    lease = h.make_lease(task_id="task_1", grants=[{
         "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
     }])
     hdrs = {"Authorization": f"Bearer {lease}"}
@@ -469,7 +469,7 @@ def test_r5_01_backfill_preserves_exact_content_bytes_from_intact_projection(tmp
     """R5-01: la ricostruzione FTS al riavvio da proiezione integra preserva spazi esterni,
     CRLF interni e newline finali; una modifica anche di un solo byte di whitespace resta rifiutata."""
     h = ServerHarness(tmp_path)
-    lease = h.make_lease(grants=[{
+    lease = h.make_lease(task_id="task_1", grants=[{
         "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
     }])
     hdrs = {"Authorization": f"Bearer {lease}"}
@@ -514,7 +514,7 @@ def test_r5_01_patch_recovery_preserves_exact_content_bytes_when_fts_missing(tmp
     """R5-01: `PATCH` (con o senza nuovo `content`) con FTS assente e proiezione integra
     recupera esattamente i byte originali verificati contro `content_hash`."""
     h = ServerHarness(tmp_path)
-    lease = h.make_lease(grants=[{
+    lease = h.make_lease(task_id="task_1", grants=[{
         "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
     }])
     hdrs = {"Authorization": f"Bearer {lease}"}
@@ -560,7 +560,7 @@ def test_r5_02_existing_mismatched_fts_without_verifiable_disk_keeps_gate_closed
     """R5-02: se `memories_fts` esiste ma il suo digest discorda da `memories.content_hash`
     e manca una proiezione integra su disco che confermi `content_hash`, il gate resta chiuso."""
     h = ServerHarness(tmp_path)
-    lease = h.make_lease(grants=[{
+    lease = h.make_lease(task_id="task_1", grants=[{
         "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
     }])
     hdrs = {"Authorization": f"Bearer {lease}"}
@@ -594,7 +594,7 @@ def test_r5_02_existing_mismatched_fts_repaired_from_verified_intact_projection(
     già sano riapre normalmente (controllo positivo)."""
     canonical = "    revisione canonica\r\n"
     h = ServerHarness(tmp_path)
-    lease = h.make_lease(grants=[{
+    lease = h.make_lease(task_id="task_1", grants=[{
         "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
     }])
     hdrs = {"Authorization": f"Bearer {lease}"}
@@ -628,7 +628,7 @@ def test_r5_02_duplicate_fts_rows_rejected_or_deduplicated_against_digest(tmp_pa
     non bypassano il controllo digest: chiudono il gate senza fonte verificabile e vengono
     bonificate a una sola riga coerente quando la proiezione su disco è integra."""
     h = ServerHarness(tmp_path)
-    lease = h.make_lease(grants=[{
+    lease = h.make_lease(task_id="task_1", grants=[{
         "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
     }])
     hdrs = {"Authorization": f"Bearer {lease}"}
@@ -669,3 +669,181 @@ def test_r5_02_duplicate_fts_rows_rejected_or_deduplicated_against_digest(tmp_pa
         rows = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchall()
     assert len(rows) == 1
     assert rows[0]["content"] == "testo canonico"
+
+
+# ── R6-01: lettura canonica centralizzata (D1) su tutti i lettori ed export ──
+
+@pytest.mark.parametrize("projection", ["precedente", "assente"])
+def test_r6_01_all_readers_return_canonical_content_when_projection_stale_or_missing(tmp_path, projection):
+    """R6-01 (D1): dopo restore parziale con SQLite/FTS alla rev 2 ma proiezione Markdown
+    obsoleta (rev 1) o assente, TUTTI i lettori (GET, Inspector, Export, Search, Context,
+    MCP get_memory/expand_memory/as_of) restituiscono contenuto e revisione canonici."""
+    h = ServerHarness(tmp_path)
+    previous = "Prima revisione obsoleta"
+    current = "    Seconda revisione canonica\r\n"
+    lease = h.make_lease(task_id="task_1", grants=[{
+        "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    with TestClient(h.op_app) as op:
+        c = op.post(
+            "/v1/memories",
+            headers={**hdrs, "Idempotency-Key": "ik-r6-01-all"},
+            json={"namespace": "task/t1", "title": "Nota R6", "content": previous, "sensitivity": "internal"},
+        )
+        assert c.status_code == 201
+        uid = c.json()["data"]["uid"]
+        with h.store.store._conn() as conn:
+            rel = conn.execute("SELECT filepath FROM memories WHERE uid = ?", (uid,)).fetchone()[0]
+        proj = h.brain_dir / rel
+        rev1_bytes = proj.read_bytes()
+        p = op.patch(f"/v1/memories/{uid}", headers=hdrs, json={"expected_revision": 1, "content": current})
+        assert p.status_code == 200
+
+    if projection == "precedente":
+        proj.write_bytes(rev1_bytes)
+    else:
+        proj.unlink()
+
+    reopened = ServerHarness(tmp_path, auto_heartbeat=False)
+    reopened._hb_seq = h._hb_seq
+    reopened.send_heartbeat_direct()
+    assert reopened.store.integrity_status()["open"] is True
+    expected_hash = sha256_hex(current.encode("utf-8"))
+    op_hdrs = {"Authorization": f"Bearer {reopened.make_lease(task_id='task_1', grants=[{'namespace': 'task/t1', 'capabilities': ['read', 'write'], 'max_sensitivity': 'internal'}])}"}
+
+    with TestClient(reopened.op_app) as op, TestClient(reopened.admin_app) as admin:
+        # 1. GET /v1/memories/{uid}
+        r_get = op.get(f"/v1/memories/{uid}", headers=op_hdrs)
+        assert r_get.status_code == 200
+        assert r_get.json()["data"]["revision"] == 2
+        assert r_get.json()["data"]["content"] == current
+
+        # 2. GET /v1/admin/inspect/{uid}
+        insp_path = f"/v1/admin/inspect/{uid}"
+        insp_tok = reopened.make_admin_token(method="GET", path=insp_path, body=b"", step_up=False)
+        r_insp = admin.get(insp_path, headers={"Authorization": f"Bearer {insp_tok}"})
+        assert r_insp.status_code == 200
+        assert r_insp.json()["data"]["revision"] == 2
+        assert r_insp.json()["data"]["content_hash"] == expected_hash
+        assert r_insp.json()["data"]["content"] == current
+
+        # 3. POST /v1/admin/exports
+        exp_tok = reopened.make_admin_token(method="POST", path="/v1/admin/exports", body=b"{}", step_up=True)
+        r_exp = admin.post("/v1/admin/exports", headers={"Authorization": f"Bearer {exp_tok}"}, content=b"{}")
+        assert r_exp.status_code == 200
+        manifest = r_exp.json()["data"]
+        jsonl = reopened.export_dir / manifest["export_id"] / "memories.jsonl"
+        assert sha256_hex(jsonl.read_bytes()) == manifest["sha256"]["memories.jsonl"]
+        rec = json.loads(jsonl.read_text(encoding="utf-8").strip())
+        assert rec["uid"] == uid and rec["revision"] == 2
+        assert rec["content_hash"] == expected_hash
+        assert rec["content"] == current
+
+        # 4. POST /v1/search
+        r_srch = op.post("/v1/search", headers=op_hdrs, json={"query": "Seconda revisione canonica"})
+        assert r_srch.status_code == 200
+        res = r_srch.json()["data"]["results"]
+        assert len(res) == 1 and res[0]["revision"] == 2 and "Seconda revisione canonica" in res[0]["excerpt"]
+
+        # 5. POST /v1/context
+        r_ctx = op.post(
+            "/v1/context", headers=op_hdrs,
+            json={"task_id": "task_1", "query": "Seconda revisione canonica", "max_tokens": 512},
+        )
+        assert r_ctx.status_code == 200
+        entries = r_ctx.json()["data"]["entries"]
+        assert any(e["uid"] == uid and e["revision"] == 2 and "Seconda revisione canonica" in e["excerpt"] for e in entries)
+
+        # 6. MCP get_memory, expand_memory, as_of
+        for tool_name, tool_args in (
+            ("get_memory", {"uid": uid}),
+            ("expand_memory", {"uids": [uid]}),
+            ("as_of", {"date": "2999-01-01", "uid": uid}),
+        ):
+            r_mcp = op.post(
+                "/mcp", headers=op_hdrs,
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": tool_name, "arguments": tool_args}},
+            )
+            assert r_mcp.status_code == 200
+            mcp_res = r_mcp.json()["result"]
+            assert mcp_res["isError"] is False
+            payload = json.loads(mcp_res["content"][0]["text"])["data"]
+            if tool_name == "get_memory":
+                assert payload["content"] == current and payload["revision"] == 2
+            else:
+                assert payload["memories"][0]["content"] == current
+
+
+@pytest.mark.parametrize("fault", ["corrupt_fts", "delete_fts", "duplicate_fts"])
+def test_r6_01_all_readers_fail_closed_503_on_unverifiable_canonical_content(tmp_path, fault):
+    """R6-01: se a runtime `memories_fts` viene corrotto, eliminato o duplicato rispetto a
+    `content_hash`, NESSUN lettore né l'export restituiscono dati incoerenti o stringa vuota:
+    rispondono tutti 503 DEGRADED e l'export non crea alcuna directory sul disco."""
+    h = ServerHarness(tmp_path)
+    lease = h.make_lease(task_id="task_1", grants=[{
+        "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    with TestClient(h.op_app) as op:
+        c = op.post(
+            "/v1/memories",
+            headers={**hdrs, "Idempotency-Key": "ik-r6-01-fault"},
+            json={"namespace": "task/t1", "title": "Nota R6 Fault", "content": "testo canonico", "sensitivity": "internal"},
+        )
+        assert c.status_code == 201
+        uid = c.json()["data"]["uid"]
+
+    with h.store.store._write() as conn:
+        if fault == "corrupt_fts":
+            conn.execute("UPDATE memories_fts SET content = ? WHERE uid = ?", ("testo alterato", uid))
+        elif fault == "delete_fts":
+            conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+        else:
+            conn.execute(
+                "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
+                (uid, "Nota R6 Fault", "duplicato spurio", ""),
+            )
+
+    exports_before = set(h.export_dir.iterdir()) if h.export_dir.exists() else set()
+
+    with TestClient(h.op_app) as op, TestClient(h.admin_app) as admin:
+        # GET operativo → 503 DEGRADED
+        r_get = op.get(f"/v1/memories/{uid}", headers=hdrs)
+        assert r_get.status_code == 503 and r_get.json()["error"]["code"] == "DEGRADED"
+
+        # Inspector admin → 503 DEGRADED
+        insp_path = f"/v1/admin/inspect/{uid}"
+        insp_tok = h.make_admin_token(method="GET", path=insp_path, body=b"", step_up=False)
+        r_insp = admin.get(insp_path, headers={"Authorization": f"Bearer {insp_tok}"})
+        assert r_insp.status_code == 503 and r_insp.json()["error"]["code"] == "DEGRADED"
+
+        # Export admin → 503 DEGRADED e nessuna directory creata
+        exp_tok = h.make_admin_token(method="POST", path="/v1/admin/exports", body=b"{}", step_up=True)
+        r_exp = admin.post("/v1/admin/exports", headers={"Authorization": f"Bearer {exp_tok}"}, content=b"{}")
+        assert r_exp.status_code == 503 and r_exp.json()["error"]["code"] == "DEGRADED"
+        exports_after = set(h.export_dir.iterdir()) if h.export_dir.exists() else set()
+        assert exports_after == exports_before
+
+        # Search e Context → 503 DEGRADED
+        r_srch = op.post("/v1/search", headers=hdrs, json={"query": "Nota"})
+        assert r_srch.status_code == 503 and r_srch.json()["error"]["code"] == "DEGRADED"
+        r_ctx = op.post("/v1/context", headers=hdrs, json={"task_id": "task_1", "query": "Nota", "max_tokens": 512})
+        assert r_ctx.status_code == 503 and r_ctx.json()["error"]["code"] == "DEGRADED"
+
+        # MCP expand_memory e as_of → isError True con DEGRADED 503
+        for tool_name, tool_args in (
+            ("expand_memory", {"uids": [uid]}),
+            ("as_of", {"date": "2999-01-01", "uid": uid}),
+        ):
+            r_mcp = op.post(
+                "/mcp", headers=hdrs,
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": tool_name, "arguments": tool_args}},
+            )
+            assert r_mcp.status_code == 200
+            mcp_res = r_mcp.json()["result"]
+            assert mcp_res["isError"] is True
+            err = json.loads(mcp_res["content"][0]["text"])["error"]
+            assert err["code"] == "DEGRADED" and err["status"] == 503

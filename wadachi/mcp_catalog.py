@@ -156,6 +156,9 @@ def _expand_memory(store, lease, args, rid):
         try:
             out.append(store.get_memory(lease, uid=str(uid), peer_uid_role=PEER_ROLE, request_id=rid)["data"])
         except ApiError as exc:
+            if exc.status_code == 503:
+                # R6-01: mai assorbire un degrado di integrità canonica in una risposta 200
+                raise
             out.append({"uid": str(uid), "error": exc.code})
     return store._envelope(lease, rid, {"memories": out, "count": len(out)})
 

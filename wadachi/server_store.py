@@ -57,7 +57,7 @@ from wadachi.acl import (
     validate_namespace,
 )
 from wadachi.auth import AuthError, LeaseClaims
-from wadachi.mdio import extract_projection_content, parse_memory_file, render_memory_file
+from wadachi.mdio import extract_projection_content, render_memory_file
 from wadachi.search import _FASTEMBED_AVAILABLE, cosine_similarity, embed_text
 from wadachi.server_durability import (
     IntegrityError,
@@ -354,18 +354,22 @@ class ServerStore:
         )
         return tx_id
 
-    def _canonical_content_for_write(self, conn: sqlite3.Connection, row: Any) -> tuple[str, str]:
-        """Recupera contenuto canonico e SHA-256 prima di una mutazione senza mai inventare `''` (R3-01, R4-02).
+    def _canonical_content(
+        self, conn: sqlite3.Connection, row: Any, *, allow_disk_recovery: bool = False
+    ) -> tuple[str, str]:
+        """Helper unico di lettura canonica (D1, R3-01, R4-02, R5-01, R6-01).
 
+        Garantisce che testo, `content_hash` e `revision` provengano sempre dalla stessa
+        versione canonica verificata nello snapshot SQLite corrente (`conn`), senza mai
+        servire testo obsoleto o stringa vuota da una proiezione Markdown vecchia o assente:
         - Se `memories.content_hash` è presente:
-          - se `memories_fts` esiste, deve coincidere esattamente col digest;
-          - se `memories_fts` manca, può ricostruire il testo dalla proiezione Markdown su disco
-            SOLO se il file è valido, regolare e il suo digest coincide con `content_hash`
-            (distinguendo anche un documento legittimamente vuoto da una fonte mancante).
-        - Se `memories.content_hash` è vuoto (record legacy pre-Server Mode), accetta
-          solo una fonte canonica verificabile: file Markdown su disco (e se FTS esiste
-          deve coincidere col file). Se manca una fonte verificabile → 503 DEGRADED
-          prima del COMMIT.
+          - richiede esattamente una riga in `memories_fts` il cui SHA-256 coincida col digest;
+          - solo nei percorsi di scrittura (`allow_disk_recovery=True`), se `memories_fts`
+            manca, può rigenerare FTS dalla proiezione Markdown su disco verificandone i byte
+            esatti contro `content_hash`; nei percorsi di lettura/export solleva `503 DEGRADED`.
+        - Se `memories.content_hash` è vuoto (record legacy pre-Server Mode):
+          - richiede la fonte canonica su disco (coerente con `memories_fts` se presente);
+            se manca o discorda solleva `503 DEGRADED` senza inventare `''`.
         """
         uid = row["uid"]
         fts_rows = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchall()
@@ -379,7 +383,9 @@ class ServerStore:
                 if sha256_hex(fts_content.encode("utf-8")) != stored_hash:
                     raise ApiError(503, "DEGRADED", f"contenuto canonico non verificabile per {uid}")
                 return fts_content, stored_hash
-            # R4-02 / R5-01: FTS assente con content_hash noto → verifica i byte esatti della proiezione su disco
+            if not allow_disk_recovery:
+                raise ApiError(503, "DEGRADED", f"contenuto canonico assente o non verificabile per {uid}")
+            # R4-02 / R5-01: in scrittura, FTS assente con content_hash noto → verifica i byte esatti su disco
             try:
                 fp = resolve_inside(self.brain_dir, _posix_rel(row["filepath"]))
                 if not fp.is_file() or fp.is_symlink():
@@ -409,13 +415,48 @@ class ServerStore:
             raise ApiError(503, "DEGRADED", f"fonte canonica illeggibile per record legacy {uid}") from exc
         if fts is not None and (fts["content"] or "") != disk_content:
             raise ApiError(503, "DEGRADED", f"contenuto FTS e Markdown discordanti per record legacy {uid}")
-        if fts is None:
+        if fts is None and allow_disk_recovery:
             tags_str = " ".join(json.loads(row["tags"] or "[]"))
             conn.execute(
                 "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
                 (uid, row["title"], disk_content, tags_str),
             )
         return disk_content, sha256_hex(disk_content.encode("utf-8"))
+
+    def _canonical_contents_map(self, conn: sqlite3.Connection, rows: Iterable[Any]) -> dict[str, str]:
+        """Variante batch dell'helper unico di lettura canonica nello snapshot `conn` (R6-01).
+
+        Verifica unicità FTS e corrispondenza `sha256(content) == content_hash` per ogni riga;
+        non usa mai fallback `''` né proiezioni Markdown non verificate.
+        """
+        rows_list = list(rows)
+        if not rows_list:
+            return {}
+        uids = [r["uid"] for r in rows_list]
+        fts_by_uid: dict[str, list[str]] = {}
+        for i in range(0, len(uids), 500):
+            chunk = uids[i:i + 500]
+            ph = ",".join("?" for _ in chunk)
+            for fr in conn.execute(f"SELECT uid, content FROM memories_fts WHERE uid IN ({ph})", chunk):
+                fts_by_uid.setdefault(fr["uid"], []).append(fr["content"] or "")
+        out: dict[str, str] = {}
+        for r in rows_list:
+            uid = r["uid"]
+            vals = fts_by_uid.get(uid, [])
+            if len(vals) > 1:
+                raise ApiError(503, "DEGRADED", f"indice FTS duplicato per {uid}")
+            stored_hash = r["content_hash"] or ""
+            if stored_hash:
+                if len(vals) != 1 or sha256_hex(vals[0].encode("utf-8")) != stored_hash:
+                    raise ApiError(503, "DEGRADED", f"contenuto canonico non verificabile per {uid}")
+                out[uid] = vals[0]
+            else:
+                out[uid], _ = self._canonical_content(conn, r, allow_disk_recovery=False)
+        return out
+
+    def _canonical_content_for_write(self, conn: sqlite3.Connection, row: Any) -> tuple[str, str]:
+        """Recupera contenuto canonico e SHA-256 prima di una mutazione (delega a `_canonical_content`)."""
+        return self._canonical_content(conn, row, allow_disk_recovery=True)
 
     def _finalize_journal_row(self, r: Any) -> None:
         """Porta il disco allo stato del DB per una riga `committed`; solleva IntegrityError
@@ -426,11 +467,14 @@ class ServerStore:
         backfill_hash: str | None = None
         with self.store._conn() as conn:
             row = conn.execute("SELECT * FROM memories WHERE uid = ?", (r["uid"],)).fetchone()
-            fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (r["uid"],)).fetchone()
+            fts_rows = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (r["uid"],)).fetchall()
             shared = conn.execute(
                 "SELECT COUNT(*) FROM memories WHERE filepath = ? AND uid != ?",
                 (r["target_rel"], r["uid"]),
             ).fetchone()[0]
+        if len(fts_rows) > 1:
+            raise IntegrityError(f"indice FTS duplicato per {r['uid']}")
+        fts = fts_rows[0] if fts_rows else None
 
         if op == "delete":
             if row is not None:
@@ -1774,9 +1818,11 @@ class ServerStore:
         peer_uid_role: str,
         request_id: str,
     ) -> dict[str, Any]:
-        """GET /v1/memories/{uid} (§5.2 anti-oracle 404, trust='untrusted_data')."""
-        with self.store._conn() as conn:
+        """GET /v1/memories/{uid} (§5.2 anti-oracle 404, trust='untrusted_data', D1 canonico)."""
+        with self._read_snapshot() as conn:
             row = self._fetch_visible_memory_row(conn, uid, lease, required_cap="read")
+            if row is not None:
+                content, _ = self._canonical_content(conn, row)
         if row is None:
             self.record_audit(
                 actor=lease.sub, peer_uid_role=peer_uid_role, lease_id=lease.jti,
@@ -1785,9 +1831,6 @@ class ServerStore:
                 correlation_id=lease.correlation_id, request_id=request_id,
             )
             raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
-
-        fp = self.brain_dir / _posix_rel(row["filepath"])
-        content = extract_projection_content(fp.read_bytes()) if fp.exists() else ""
 
         self.record_audit(
             actor=lease.sub, peer_uid_role=peer_uid_role, lease_id=lease.jti,
@@ -2136,16 +2179,6 @@ class ServerStore:
             conn.close()
 
     @staticmethod
-    def _fts_contents(conn: sqlite3.Connection, uids: list[str]) -> dict[str, str]:
-        out: dict[str, str] = {}
-        for i in range(0, len(uids), 500):
-            chunk = uids[i:i + 500]
-            ph = ",".join("?" for _ in chunk)
-            for r in conn.execute(f"SELECT uid, content FROM memories_fts WHERE uid IN ({ph})", chunk):
-                out[r["uid"]] = r["content"] or ""
-        return out
-
-    @staticmethod
     def _fts_matching(conn: sqlite3.Connection, fts_q: str, uids: list[str]) -> set[str]:
         """Solo filtro di match, ristretto ai candidati: l'appartenenza di un documento
         al risultato di MATCH non dipende dagli altri documenti dell'indice."""
@@ -2210,7 +2243,7 @@ class ServerStore:
         if not candidates:
             return []
         uids = [r["uid"] for r in candidates]
-        contents = self._fts_contents(conn, uids)
+        contents = self._canonical_contents_map(conn, candidates)
 
         fts_ranks: dict[str, int] = {}
         tokens = [t for t in query.replace('"', " ").split() if len(t) >= 2][:12]
@@ -2219,7 +2252,7 @@ class ServerStore:
             if matched:
                 terms = [t.lower() for t in self._TOKEN_RE.findall(" ".join(tokens))]
                 bm = self._bm25_in_scope(
-                    {r["uid"]: f"{r['title']} {contents.get(r['uid'], '')}" for r in candidates if r["uid"] in matched},
+                    {r["uid"]: f"{r['title']} {contents[r['uid']]}" for r in candidates if r["uid"] in matched},
                     terms,
                 )
                 order = sorted(matched, key=lambda u: (-bm.get(u, 0.0), u))
@@ -2233,7 +2266,7 @@ class ServerStore:
                 if emb is not None:
                     vec = np.frombuffer(emb, dtype=np.float32)
                 else:
-                    vec = embed_text(f"{r['title']}. {contents.get(r['uid'], '')[:1000]}")
+                    vec = embed_text(f"{r['title']}. {contents[r['uid']][:1000]}")
                 if vec is not None:
                     sem_pairs.append((cosine_similarity(q_emb, vec), r["uid"]))
         sem_pairs.sort(key=lambda x: (-x[0], x[1]))
@@ -2243,7 +2276,7 @@ class ServerStore:
         scored: list[tuple[float, Any, str]] = []
         for r in candidates:
             uid = r["uid"]
-            body = contents.get(uid, "")
+            body = contents[uid]
             rrf = 0.0
             if uid in fts_ranks:
                 rrf += 1.0 / (60.0 + fts_ranks[uid])
@@ -2791,7 +2824,7 @@ class ServerStore:
                 if anchor is None:
                     raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
             visible_rows = self._query_in_scope_candidates(conn, eff_scope)
-            contents = self._fts_contents(conn, [r["uid"] for r in visible_rows])
+            contents = self._canonical_contents_map(conn, visible_rows)
             visible_ids = {r["id"] for r in visible_rows}
             supersessions = [
                 (r["memory_id"], r["superseded_by"])
@@ -2806,7 +2839,7 @@ class ServerStore:
                 return [
                     {
                         "id": r["id"], "title": r["title"], "tags": json.loads(r["tags"] or "[]"),
-                        "category": r["category"], "content": contents.get(r["uid"], ""),
+                        "category": r["category"], "content": contents[r["uid"]],
                         "filepath": r["filepath"], "embedding": r["embedding"],
                     }
                     for r in visible_rows
@@ -3023,12 +3056,14 @@ class ServerStore:
                     (r["id"], cutoff),
                 ).fetchone()
                 if v is None:
-                    content = self._fts_contents(conn, [r["uid"]]).get(r["uid"], "")
                     sens = r["sensitivity"]
+                    if not grant.allows("read", sens):
+                        continue
+                    content, _ = self._canonical_content(conn, r)
                 else:
                     sens, content = self._version_label(v)
-                if not grant.allows("read", sens):
-                    continue
+                    if not grant.allows("read", sens):
+                        continue
                 out.append({**self._row_meta(r), "sensitivity_then": sens,
                             "content": escape_data_delimiters(content)})
         self._audit_read(lease, "MCP as_of", eff.keys(), object_uid=uid or "",
@@ -3325,22 +3360,28 @@ class ServerStore:
         peer_uid_role: str,
         request_id: str,
     ) -> dict[str, Any]:
-        """§5.4: scrive SOLO in `WADACHI_EXPORT_DIR` (mai path dal client), JSONL + manifest SHA-256."""
+        """§5.4 / D1: scrive SOLO in `WADACHI_EXPORT_DIR` (mai path dal client), JSONL + manifest SHA-256.
+
+        Legge metadati, tombstone e contenuto canonico verificato in un unico snapshot SQLite
+        PRIMA di creare la directory di export: un'incoerenza di integrità fallisce `503 DEGRADED`
+        senza mai confermare né creare un export contraddittorio (R6-01).
+        """
+        with self._read_snapshot() as conn:
+            mem_rows = conn.execute("SELECT * FROM memories ORDER BY id ASC").fetchall()
+            contents = self._canonical_contents_map(conn, mem_rows)
+            mems = [dict(r) for r in mem_rows]
+            tombs = [dict(r) for r in conn.execute("SELECT * FROM tombstones ORDER BY deleted_at ASC").fetchall()]
+
         self.export_dir.mkdir(parents=True, exist_ok=True)
         export_id = f"exp_{uuid7()}"
         out_dir = self.export_dir / export_id
         out_dir.mkdir(parents=True, exist_ok=False)
 
-        with self.store._conn() as conn:
-            mems = [dict(r) for r in conn.execute("SELECT * FROM memories ORDER BY id ASC").fetchall()]
-            tombs = [dict(r) for r in conn.execute("SELECT * FROM tombstones ORDER BY deleted_at ASC").fetchall()]
-
         jsonl_path = out_dir / "memories.jsonl"
         with open(jsonl_path, "w", encoding="utf-8") as fh:
             for m in mems:
                 m.pop("embedding", None)
-                fp = self.brain_dir / _posix_rel(m["filepath"])
-                m["content"] = extract_projection_content(fp.read_bytes()) if fp.exists() else ""
+                m["content"] = contents[m["uid"]]
                 fh.write(json.dumps(m, ensure_ascii=False, sort_keys=True) + "\n")
 
         tomb_path = out_dir / "tombstones.jsonl"
@@ -3373,10 +3414,11 @@ class ServerStore:
             return [dict(r) for r in conn.execute("SELECT * FROM tombstones ORDER BY deleted_at DESC").fetchall()]
 
     def admin_inspect_memory(self, uid: str) -> dict[str, Any]:
-        with self.store._conn() as conn:
+        with self._read_snapshot() as conn:
             row = conn.execute("SELECT * FROM memories WHERE uid = ?", (uid,)).fetchone()
             if row is None:
                 raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
+            content, _ = self._canonical_content(conn, row)
             versions = [
                 dict(v) for v in conn.execute(
                     "SELECT id, replaced_at FROM memory_versions WHERE memory_id = ? ORDER BY id DESC",
@@ -3385,7 +3427,6 @@ class ServerStore:
             ]
         d = dict(row)
         d.pop("embedding", None)
-        fp = self.brain_dir / _posix_rel(row["filepath"])
-        d["content"] = extract_projection_content(fp.read_bytes()) if fp.exists() else ""
+        d["content"] = content
         d["versions"] = versions
         return d

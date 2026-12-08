@@ -470,17 +470,24 @@ class ServerStore:
             conn.execute("UPDATE write_journal SET state = 'done' WHERE tx_id = ?", (r["tx_id"],))
 
     def _finalize_or_close_gate(self, tx_id: str) -> None:
-        """Finalizzazione a runtime: se fallisce, chiude il gate E solleva 503 DEGRADED (R3-01)."""
-        with self.store._conn() as conn:
-            r = conn.execute("SELECT * FROM write_journal WHERE tx_id = ?", (tx_id,)).fetchone()
+        """Finalizzazione a runtime: se fallisce, chiude il gate E solleva 503 DEGRADED (R3-01, R4-01).
+
+        Copre l'intero percorso post-commit — inclusa la rilettura iniziale della riga di
+        journal e gli errori SQLite (`sqlite3.Error`) sull'UPDATE `state = 'done'` —
+        così un errore dopo il COMMIT non sfugge mai come HTTP 500 con gate ancora aperto.
+        """
         try:
+            with self.store._conn() as conn:
+                r = conn.execute("SELECT * FROM write_journal WHERE tx_id = ?", (tx_id,)).fetchone()
+            if r is None:
+                raise IntegrityError(f"riga journal {tx_id} assente dopo commit")
             self._finalize_journal_row(r)
-        except (IntegrityError, OSError) as exc:
+        except (IntegrityError, OSError, sqlite3.Error) as exc:
             self._close_gate(f"finalizzazione journal {tx_id} fallita: {exc}")
             raise ApiError(
                 503,
                 "DEGRADED",
-                f"commit registrato ma proiezione su disco non finalizzata ({tx_id}); gate chiuso",
+                f"commit registrato ma proiezione o journal non finalizzati ({tx_id}); gate chiuso",
                 extra={"tx_id": tx_id, "committed": True},
             ) from exc
 
@@ -496,10 +503,14 @@ class ServerStore:
         - Staging: un temporaneo senza riga `committed` appartiene a una
           transazione mai confermata e si rimuove.
         """
-        with self.store._conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM write_journal WHERE state NOT IN ('done', 'rolled_back') ORDER BY tx_id"
-            ).fetchall()
+        try:
+            with self.store._conn() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM write_journal WHERE state NOT IN ('done', 'rolled_back') ORDER BY tx_id"
+                ).fetchall()
+        except sqlite3.Error as exc:
+            self._gate_reasons.append(f"lettura journal di recovery fallita: {exc}")
+            return
         live_temps: set[str] = set()
         for r in rows:
             if r["state"] != "committed" or not r["target_rel"]:
@@ -511,7 +522,7 @@ class ServerStore:
                 continue
             try:
                 self._finalize_journal_row(r)
-            except (IntegrityError, OSError) as exc:
+            except (IntegrityError, OSError, sqlite3.Error) as exc:
                 self._gate_reasons.append(f"journal {r['tx_id']} non finalizzabile: {exc}")
                 if r["temp_name"]:
                     live_temps.add(r["temp_name"])

@@ -190,3 +190,113 @@ def test_runtime_finalization_failure_returns_503_and_reopen_recovers_determinis
     assert (h.brain_dir / row0["filepath"]).read_text(encoding="utf-8") == reopened._render_projection(
         row_after, "versione C legacy"
     )
+
+
+# ── R4-01: errori SQLite post-commit nella finalizzazione del journal ──
+
+def test_sqlite_error_during_journal_completion_returns_503_closes_gate_and_recovers(tmp_path, legacy_brain):
+    """R4-01: errore SQLite sull'UPDATE `write_journal.state = 'done'` → 503 DEGRADED
+    con committed=True + tx_id, gate chiuso (anche verso richieste operative), e
+    recovery deterministico alla riapertura una volta rimosso il guasto."""
+    uid = legacy_brain
+    h = ServerHarness(tmp_path)
+    with h.store.store._write() as conn:
+        conn.execute(
+            """CREATE TRIGGER fail_journal_done_r4
+               BEFORE UPDATE OF state ON write_journal
+               WHEN NEW.state = 'done'
+               BEGIN
+                   SELECT RAISE(ABORT, 'simulated sqlite journal completion error');
+               END;"""
+        )
+
+    lease = h.make_lease(grants=[{
+        "namespace": "project/alpha", "capabilities": ["read", "write"], "max_sensitivity": "restricted",
+    }])
+    with TestClient(h.admin_app, raise_server_exceptions=False) as admin, TestClient(h.op_app) as op:
+        r = _promote(admin, h, uid, status="verified", sensitivity="personal")
+        assert r.status_code == 503
+        err = r.json()["error"]
+        assert err["code"] == "DEGRADED"
+        assert err.get("committed") is True
+        assert err.get("tx_id")
+        assert h.store.integrity_status()["open"] is False
+
+        # Il gate chiuso deve bloccare subito il piano operativo
+        g = op.get(f"/v1/memories/{uid}", headers={"Authorization": f"Bearer {lease}"})
+        assert g.status_code == 503
+        assert g.json()["error"]["code"] == "DEGRADED"
+
+    with h.store.store._conn() as conn:
+        j_state = conn.execute(
+            "SELECT state FROM write_journal WHERE uid = ? AND op = 'promote'", (uid,)
+        ).fetchone()[0]
+    assert j_state == "committed"
+
+    # Rimosso il guasto SQLite, la riapertura completa la finalizzazione e riapre il gate
+    with h.store.store._write() as conn:
+        conn.execute("DROP TRIGGER fail_journal_done_r4")
+    reopened = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened.integrity_status()["open"] is True
+    with reopened.store._conn() as conn:
+        j_after = conn.execute(
+            "SELECT state FROM write_journal WHERE uid = ? AND op = 'promote'", (uid,)
+        ).fetchone()[0]
+    assert j_after == "done"
+
+
+def test_sqlite_error_in_finalize_and_persist_gate_still_closes_in_memory_gate(tmp_path):
+    """R4-01: anche se falliscono sia la finalizzazione SQLite sia `_persist_gate()`,
+    la risposta resta 503 DEGRADED (committed=True, tx_id) e il gate in memoria si chiude."""
+    h = ServerHarness(tmp_path)
+    lease = h.make_lease(grants=[{
+        "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    with TestClient(h.op_app, raise_server_exceptions=False) as op:
+        c = op.post(
+            "/v1/memories",
+            headers={**hdrs, "Idempotency-Key": "ik-r4-01-create"},
+            json={
+                "namespace": "task/t1", "title": "Nota R4-01", "content": "corpo iniziale",
+                "sensitivity": "internal",
+            },
+        )
+        assert c.status_code == 201
+        uid = c.json()["data"]["uid"]
+
+        with (
+            patch.object(h.store, "_finalize_journal_row", side_effect=sqlite3.OperationalError("database is locked")),
+            patch.object(h.store, "_persist_gate", side_effect=sqlite3.OperationalError("readonly database")),
+        ):
+            r = op.patch(
+                f"/v1/memories/{uid}",
+                headers=hdrs,
+                json={"expected_revision": 1, "tags": ["r4-test"]},
+            )
+            assert r.status_code == 503
+            err = r.json()["error"]
+            assert err["code"] == "DEGRADED"
+            assert err.get("committed") is True
+            assert err.get("tx_id")
+            assert h.store.integrity_status()["open"] is False
+
+            # Richiesta successiva bloccata dal gate in memoria anche se il DB non ha persistito 'closed'
+            g = op.get(f"/v1/memories/{uid}", headers=hdrs)
+            assert g.status_code == 503
+            assert g.json()["error"]["code"] == "DEGRADED"
+
+
+def test_sqlite_error_reading_journal_in_finalize_or_close_gate_returns_503(tmp_path):
+    """R4-01: anche un errore SQLite già nella SELECT iniziale di `_finalize_or_close_gate`
+    chiude il gate e solleva ApiError 503 DEGRADED con committed=True e tx_id."""
+    from wadachi.server_store import ApiError
+
+    h = ServerHarness(tmp_path)
+    with patch.object(h.store.store, "_conn", side_effect=sqlite3.OperationalError("disk I/O error")):
+        with pytest.raises(ApiError) as ei:
+            h.store._finalize_or_close_gate("tx-select-fail")
+    assert ei.value.status_code == 503
+    assert ei.value.code == "DEGRADED"
+    assert ei.value.extra == {"tx_id": "tx-select-fail", "committed": True}
+    assert h.store.integrity_status()["open"] is False

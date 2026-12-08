@@ -736,6 +736,9 @@ def create_op_app(ctx: ServerContext) -> Starlette:
                     result = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
                               "isError": False}
                 except ApiError as exc:
+                    if exc.status_code == 503 and exc.extra.get("committed"):
+                        # R4-01: commit registrato ma finalizzazione fallita → 503 HTTP con committed+tx_id
+                        raise
                     # Errore di esecuzione del tool: nel risultato, come prevede MCP
                     err = {"error": {"code": exc.code, "message": exc.message, "status": exc.status_code, **exc.extra}}
                     result = {"content": [{"type": "text", "text": json.dumps(err, ensure_ascii=False)}],

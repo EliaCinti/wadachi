@@ -1,0 +1,21 @@
+SHA: 9adce2f6bc909e65166b385de7161a975d9561f3
+DATE: 2026-12-08T06:24:39Z
+PLATFORM: Darwin Elias-Mac-mini.local 27.0.0 Darwin Kernel Version 27.0.0: Tue Aug 11 21:02:57 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T8132 arm64
+PYTHON: Python 3.14.2
+CONTRACT_SHA256: 8c9bf025f5592fc837904b1f3731c4a7a614142743dca8612982d64de87df63d
+---
+........................................................................ [ 13%]
+........................................................................ [ 27%]
+........................................................................ [ 41%]
+........................................................................ [ 55%]
+........................................................................ [ 69%]
+........................................................................ [ 83%]
+........................................................................ [ 97%]
+...............                                                          [100%]
+=============================== warnings summary ===============================
+tests/test_server_acl_and_api.py:11
+  /private/tmp/wadachi-r2-verify-L1Wqnu/tests/test_server_acl_and_api.py:11: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+519 passed, 1 warning in 20.01s

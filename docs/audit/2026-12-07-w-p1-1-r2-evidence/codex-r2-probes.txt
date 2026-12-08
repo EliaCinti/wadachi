@@ -1,0 +1,17 @@
+SHA: 9adce2f6bc909e65166b385de7161a975d9561f3
+DATE: 2026-12-08T06:25:00Z
+PROBES: /Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/
+---
+============================= test session starts ==============================
+platform darwin -- Python 3.14.2, pytest-9.1.1, pluggy-1.6.0 -- /Volumes/ExtremeSSD/wadachi/venv/bin/python
+rootdir: /Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2
+plugins: anyio-4.14.2
+collecting ... collected 5 items
+
+../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/test_history_policy.py::test_historical_visibility_requires_known_label[restricted-True] PASSED [ 20%]
+../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/test_history_policy.py::test_historical_visibility_requires_known_label[excluded-False] PASSED [ 40%]
+../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/test_history_policy.py::test_historical_visibility_requires_known_label[None-False] PASSED [ 60%]
+../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/test_stream_boundary.py::test_signed_revocation_between_asgi_frames[baseline] PASSED [ 80%]
+../../../Volumes/ExtremeSSD/home_server_agentico/docs/audit/2026-12-07-w-p1-1-r2/test_stream_boundary.py::test_signed_revocation_between_asgi_frames[revoca] PASSED [100%]
+
+============================== 5 passed in 0.23s ===============================

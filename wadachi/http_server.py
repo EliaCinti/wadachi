@@ -990,7 +990,7 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
         except AuthError as exc:
             return _error_response(exc.status_code, exc.code, str(exc), rid)
         except ApiError as exc:
-            return _error_response(exc.status_code, exc.code, exc.message, rid)
+            return _error_response(exc.status_code, exc.code, exc.message, rid, extra=exc.extra)
 
     async def get_tombstones(request: Request) -> JSONResponse:
         rid = _req_id(request)
@@ -1019,7 +1019,7 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
         except AuthError as exc:
             return _error_response(exc.status_code, exc.code, str(exc), rid)
         except ApiError as exc:
-            return _error_response(exc.status_code, exc.code, exc.message, rid)
+            return _error_response(exc.status_code, exc.code, exc.message, rid, extra=exc.extra)
 
     async def get_inspect_memory(request: Request) -> JSONResponse:
         rid = _req_id(request)

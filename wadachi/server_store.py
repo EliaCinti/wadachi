@@ -354,12 +354,48 @@ class ServerStore:
         )
         return tx_id
 
+    def _canonical_content_for_write(self, conn: sqlite3.Connection, row: Any) -> tuple[str, str]:
+        """Recupera contenuto canonico e SHA-256 prima di una mutazione senza mai inventare `''` (R3-01).
+
+        - Se `memories.content_hash` è presente, `memories_fts` deve esistere e coincidere.
+        - Se `memories.content_hash` è vuoto (record legacy pre-Server Mode), accetta
+          solo una fonte canonica verificabile: file Markdown su disco (e se FTS esiste
+          deve coincidere col file). Se manca una fonte verificabile → 503 DEGRADED
+          prima del COMMIT.
+        """
+        uid = row["uid"]
+        fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+        stored_hash = row["content_hash"] or ""
+        if stored_hash:
+            if fts is None or sha256_hex((fts["content"] or "").encode("utf-8")) != stored_hash:
+                raise ApiError(503, "DEGRADED", f"contenuto canonico non verificabile per {uid}")
+            return fts["content"] or "", stored_hash
+
+        # Record legacy con content_hash ancora vuoto: richiede fonte canonica reale su disco
+        try:
+            fp = resolve_inside(self.brain_dir, _posix_rel(row["filepath"]))
+        except IntegrityError as exc:
+            raise ApiError(503, "DEGRADED", f"percorso canonico non valido per {uid}") from exc
+        if not fp.is_file() or fp.is_symlink():
+            raise ApiError(503, "DEGRADED", f"fonte canonica assente per record legacy {uid}")
+        disk_content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+        if fts is not None and (fts["content"] or "") != disk_content:
+            raise ApiError(503, "DEGRADED", f"contenuto FTS e Markdown discordanti per record legacy {uid}")
+        if fts is None:
+            tags_str = " ".join(json.loads(row["tags"] or "[]"))
+            conn.execute(
+                "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
+                (uid, row["title"], disk_content, tags_str),
+            )
+        return disk_content, sha256_hex(disk_content.encode("utf-8"))
+
     def _finalize_journal_row(self, r: Any) -> None:
         """Porta il disco allo stato del DB per una riga `committed`; solleva IntegrityError
         se lo stato non è verificabile. Idempotente: usata a runtime e in recovery."""
         op = r["op"]
         target = resolve_inside(self.brain_dir, r["target_rel"])
         temp: Path | None = staging_temp(self.brain_dir, r["temp_name"]) if r["temp_name"] else None
+        backfill_hash: str | None = None
         with self.store._conn() as conn:
             row = conn.execute("SELECT * FROM memories WHERE uid = ?", (r["uid"],)).fetchone()
             fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (r["uid"],)).fetchone()
@@ -384,9 +420,24 @@ class ServerStore:
             else:
                 if _posix_rel(row["filepath"]) != r["target_rel"]:
                     raise IntegrityError(f"journal e DB discordano sul percorso di {r['uid']}")
-                if fts is None or sha256_hex((fts["content"] or "").encode("utf-8")) != row["content_hash"]:
-                    raise IntegrityError(f"contenuto canonico non verificabile per {r['uid']}")
-                expected = self._render_projection(row, fts["content"]).encode("utf-8")
+                if row["content_hash"]:
+                    if fts is None or sha256_hex((fts["content"] or "").encode("utf-8")) != row["content_hash"]:
+                        raise IntegrityError(f"contenuto canonico non verificabile per {r['uid']}")
+                    canonical_content = fts["content"] or ""
+                else:
+                    # R3-01: recupero deterministico di una riga legacy già rimasta `committed`
+                    # con content_hash vuoto — ammesso solo se `memories_fts` esiste e la sua
+                    # proiezione renderizzata coincide esattamente con `write_journal.file_hash`.
+                    if fts is None or not r["file_hash"]:
+                        raise IntegrityError(f"contenuto canonico non verificabile per {r['uid']}")
+                    canonical_content = fts["content"] or ""
+                    candidate_hash = sha256_hex(self._render_projection(row, canonical_content).encode("utf-8"))
+                    if candidate_hash != r["file_hash"]:
+                        raise IntegrityError(
+                            f"contenuto canonico legacy non coincide col file_hash del journal per {r['uid']}"
+                        )
+                    backfill_hash = sha256_hex(canonical_content.encode("utf-8"))
+                expected = self._render_projection(row, canonical_content).encode("utf-8")
                 expected_hash = sha256_hex(expected)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 current = sha256_file(target)
@@ -411,16 +462,27 @@ class ServerStore:
             raise IntegrityError(f"operazione di journal sconosciuta: {op!r}")
 
         with self.store._write() as conn:
+            if backfill_hash is not None:
+                conn.execute(
+                    "UPDATE memories SET content_hash = ? WHERE uid = ? AND content_hash = ''",
+                    (backfill_hash, r["uid"]),
+                )
             conn.execute("UPDATE write_journal SET state = 'done' WHERE tx_id = ?", (r["tx_id"],))
 
     def _finalize_or_close_gate(self, tx_id: str) -> None:
-        """Finalizzazione a runtime: se fallisce, il gate si chiude (fail-closed)."""
+        """Finalizzazione a runtime: se fallisce, chiude il gate E solleva 503 DEGRADED (R3-01)."""
         with self.store._conn() as conn:
             r = conn.execute("SELECT * FROM write_journal WHERE tx_id = ?", (tx_id,)).fetchone()
         try:
             self._finalize_journal_row(r)
         except (IntegrityError, OSError) as exc:
             self._close_gate(f"finalizzazione journal {tx_id} fallita: {exc}")
+            raise ApiError(
+                503,
+                "DEGRADED",
+                f"commit registrato ma proiezione su disco non finalizzata ({tx_id}); gate chiuso",
+                extra={"tx_id": tx_id, "committed": True},
+            ) from exc
 
     # ── Bootstrap & Crash Recovery Journal (W22, W11-04) ──────
 
@@ -470,6 +532,7 @@ class ServerStore:
             self._gate_open = False
             if reason not in self._gate_reasons:
                 self._gate_reasons.append(reason)
+            self._data_watermark += 1
             self._context_cache.clear()
             self._packs.clear()
         try:
@@ -687,21 +750,52 @@ class ServerStore:
         self._force_emergency_stop_corrupt()
 
     def _sync_fts_if_needed(self) -> None:
-        """Popola `memories_fts` se vuota ma esistono memorie (post-migrazione v4)."""
+        """Popola `memories_fts` e `content_hash` per record legacy sani (post-migrazione v4/v5, R3-01).
+
+        Non inventa mai `''` se il file Markdown manca: lascia il record senza FTS/hash
+        così ogni mutazione o recovery fallirà in modo fail-closed.
+        """
         with self.store._write() as conn:
-            fts_n = conn.execute("SELECT COUNT(*) FROM memories_fts").fetchone()[0]
-            mem_n = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-            if fts_n == 0 and mem_n > 0:
-                rows = conn.execute("SELECT uid, title, tags, filepath FROM memories").fetchall()
-                for r in rows:
-                    fp = self.brain_dir / _posix_rel(r["filepath"])
-                    content = ""
-                    if fp.exists():
-                        content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+            pending_uids = {
+                r[0] for r in conn.execute(
+                    "SELECT uid FROM write_journal WHERE state NOT IN ('done', 'rolled_back') AND uid != ''"
+                ).fetchall()
+            }
+            fts_by_uid = {
+                r["uid"]: r["content"] or ""
+                for r in conn.execute("SELECT uid, content FROM memories_fts").fetchall()
+            }
+            rows = conn.execute("SELECT uid, title, tags, filepath, content_hash FROM memories").fetchall()
+            for r in rows:
+                uid = r["uid"]
+                if uid in pending_uids:
+                    continue
+                has_fts = uid in fts_by_uid
+                has_hash = bool(r["content_hash"])
+                if has_fts and has_hash:
+                    continue
+                try:
+                    fp = resolve_inside(self.brain_dir, _posix_rel(r["filepath"]))
+                except IntegrityError:
+                    continue
+                if not fp.is_file() or fp.is_symlink():
+                    continue
+                disk_content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+                if not has_fts:
                     tags_str = " ".join(json.loads(r["tags"] or "[]"))
                     conn.execute(
                         "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
-                        (r["uid"], r["title"], content, tags_str),
+                        (uid, r["title"], disk_content, tags_str),
+                    )
+                    if not has_hash:
+                        conn.execute(
+                            "UPDATE memories SET content_hash = ? WHERE uid = ? AND content_hash = ''",
+                            (sha256_hex(disk_content.encode("utf-8")), uid),
+                        )
+                elif not has_hash and fts_by_uid[uid] == disk_content:
+                    conn.execute(
+                        "UPDATE memories SET content_hash = ? WHERE uid = ? AND content_hash = ''",
+                        (sha256_hex(disk_content.encode("utf-8")), uid),
                     )
 
     # ── Audit Hash-Chain (§5.5, W15) ──────────────────────────
@@ -1720,9 +1814,13 @@ class ServerStore:
                 now = _utcnow()
                 new_rev = row["revision"] + 1
                 new_tags = payload.get("tags") if payload.get("tags") is not None else json.loads(row["tags"] or "[]")
-                fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
-                old_content = fts["content"] if fts is not None else ""
-                eff_content = new_content if new_content is not None else old_content
+                if new_content is None:
+                    old_content, _ = self._canonical_content_for_write(conn, row)
+                    eff_content = old_content
+                else:
+                    fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+                    old_content = fts["content"] if fts is not None else ""
+                    eff_content = new_content
                 quarantined = bool(row["quarantine"]) or is_suspicious_poisoning(eff_content)
 
                 if new_content is not None:
@@ -2970,17 +3068,17 @@ class ServerStore:
                 new_sens = target_sensitivity or row["sensitivity"]
                 new_rev = row["revision"] + 1
                 now = _utcnow()
-                fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+                canonical_content, content_hash = self._canonical_content_for_write(conn, row)
                 new_fields = dict(row)
                 new_fields.update(status=target_status, sensitivity=new_sens, updated_at=now)
                 temp_name, temp, file_hash = self._stage_projection(
-                    self._render_projection(new_fields, fts["content"] if fts else "")
+                    self._render_projection(new_fields, canonical_content)
                 )
                 hooks.undo.append(lambda: temp.unlink(missing_ok=True))
                 conn.execute(
                     "UPDATE memories SET status = ?, sensitivity = ?, quarantine = 0, "
-                    "revision = ?, updated_at = ? WHERE id = ?",
-                    (target_status, new_sens, new_rev, now, row["id"]),
+                    "revision = ?, updated_at = ?, content_hash = ? WHERE id = ?",
+                    (target_status, new_sens, new_rev, now, content_hash, row["id"]),
                 )
                 tx_id = self._journal_insert(
                     conn, op="promote", target_rel=_posix_rel(row["filepath"]), uid=uid,

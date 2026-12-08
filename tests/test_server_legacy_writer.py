@@ -1,0 +1,192 @@
+"""R3-01: durabilità del writer su record legacy migrati e recupero journal `committed` (D1, W22).
+
+Copre:
+1. Promozione admin (`POST /v1/admin/promote`) e `PATCH` su brain legacy v4 migrato a v5:
+   contenuto preservato, `content_hash` valorizzato, journal `done`, proiezione Markdown
+   aggiornata, gate aperto subito e dopo riapertura di `ServerStore`.
+2. Recupero deterministico di un DB già rimasto con riga `write_journal.state = 'committed'`
+   e `memories.content_hash = ''` (esito lasciato dal bug `9adce2f`): alla riapertura
+   `_recover_journal()` verifica `file_hash` contro il rendering da `memories_fts`,
+   completa la proiezione, valorizza `content_hash`, marca `done` e apre il gate.
+3. Assenza di fonte canonica verificabile (nessuna riga `memories_fts` né file su disco):
+   né `admin_promote`, né `patch_memory` (senza `content`), né `_recover_journal()`
+   inventano contenuto vuoto; fallimento fail-closed prima del commit o gate chiuso.
+4. Proiezione non finalizzabile a runtime dopo COMMIT SQLite (`OSError`):
+   `_finalize_or_close_gate` chiude il gate E solleva 503 `DEGRADED` (con `committed=True`
+   e `tx_id`), mai un falso 200; risolta la causa su disco, la riapertura recupera
+   deterministcamente il journal `committed` e riapre il gate.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from unittest.mock import patch
+
+import pytest
+from starlette.testclient import TestClient
+
+from server_test_helpers import ServerHarness
+from test_server_legacy_history import legacy_brain  # noqa: F401
+from wadachi.server_store import ServerStore
+from wadachi.uid import sha256_hex
+
+
+def _promote(admin: TestClient, h: ServerHarness, uid: str, *, status: str = "verified", sensitivity: str = "personal"):
+    path = "/v1/admin/promote"
+    body = json.dumps({"uid": uid, "status": status, "sensitivity": sensitivity}).encode("utf-8")
+    tok = h.make_admin_token(method="POST", path=path, body=body, step_up=True)
+    return admin.post(path, content=body, headers={"Authorization": f"Bearer {tok}"})
+
+
+def test_legacy_promote_updates_hash_projection_journal_and_survives_reopen(tmp_path, legacy_brain):
+    uid = legacy_brain
+    h = ServerHarness(tmp_path)
+    with h.store.store._conn() as conn:
+        row0 = conn.execute("SELECT filepath, revision FROM memories WHERE uid = ?", (uid,)).fetchone()
+    proj = h.brain_dir / row0["filepath"]
+    before_bytes = proj.read_bytes()
+
+    lease = h.make_lease(grants=[{
+        "namespace": "project/alpha", "capabilities": ["read", "write"], "max_sensitivity": "restricted",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    with TestClient(h.op_app) as op, TestClient(h.admin_app) as admin:
+        r = _promote(admin, h, uid, status="verified", sensitivity="personal")
+        assert r.status_code == 200
+        g = op.get(f"/v1/memories/{uid}", headers=hdrs)
+        assert g.status_code == 200
+        assert g.json()["data"]["content"] == "versione C legacy"
+        assert g.json()["data"]["sensitivity"] == "personal"
+
+    with h.store.store._conn() as conn:
+        j_state = conn.execute("SELECT state FROM write_journal WHERE uid = ? AND op = 'promote'", (uid,)).fetchone()
+        row_after = conn.execute("SELECT * FROM memories WHERE uid = ?", (uid,)).fetchone()
+    assert j_state[0] == "done"
+    assert row_after["revision"] == row0["revision"] + 1
+    assert row_after["content_hash"] == sha256_hex("versione C legacy".encode("utf-8"))
+    assert proj.read_bytes() != before_bytes
+    assert proj.read_text(encoding="utf-8") == h.store._render_projection(row_after, "versione C legacy")
+    assert h.store.integrity_status()["open"] is True
+
+    reopened = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened.integrity_status()["open"] is True
+
+
+def test_reopen_recovers_preexisting_committed_legacy_promote_journal(tmp_path, legacy_brain):
+    """Simula un brain già rimasto con promote `committed` e `content_hash == ''` (bug `9adce2f`)."""
+    uid = legacy_brain
+    h = ServerHarness(tmp_path)
+    with h.store.store._conn() as conn:
+        row = conn.execute("SELECT * FROM memories WHERE uid = ?", (uid,)).fetchone()
+        fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+    assert fts is not None and fts["content"] == "versione C legacy"
+
+    new_fields = dict(row)
+    new_fields.update(status="verified", sensitivity="personal", updated_at="2026-12-08T00:00:00Z")
+    expected_md = h.store._render_projection(new_fields, fts["content"])
+    expected_file_hash = sha256_hex(expected_md.encode("utf-8"))
+
+    # Forza lo stato corrotto lasciato dal vecchio bug: content_hash='', journal='committed',
+    # file su disco non aggiornato e gate chiuso.
+    with h.store.store._write() as conn:
+        conn.execute(
+            "UPDATE memories SET status = 'verified', sensitivity = 'personal', "
+            "revision = revision + 1, updated_at = '2026-12-08T00:00:00Z', content_hash = '' WHERE uid = ?",
+            (uid,),
+        )
+        conn.execute(
+            "INSERT INTO write_journal (tx_id, op, target_path, temp_path, state, created_at, "
+            "target_rel, temp_name, uid, file_hash) VALUES ('tx-legacy-stuck', 'promote', '', '', "
+            "'committed', '2026-12-08T00:00:00Z', ?, '', ?, ?)",
+            (row["filepath"], uid, expected_file_hash),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO system_state (key, value, updated_at) "
+            "VALUES ('integrity_gate', 'closed', '2026-12-08T00:00:00Z')"
+        )
+
+    reopened = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened.integrity_status()["open"] is True
+    with reopened.store._conn() as conn:
+        j_state = conn.execute("SELECT state FROM write_journal WHERE tx_id = 'tx-legacy-stuck'").fetchone()[0]
+        chash = conn.execute("SELECT content_hash FROM memories WHERE uid = ?", (uid,)).fetchone()[0]
+    assert j_state == "done"
+    assert chash == sha256_hex("versione C legacy".encode("utf-8"))
+    proj = h.brain_dir / row["filepath"]
+    assert proj.read_text(encoding="utf-8") == expected_md
+
+
+def test_missing_canonical_source_never_invents_empty_content(tmp_path, legacy_brain):
+    """Se mancano FTS e file canonico, promote e recovery falliscono fail-closed senza inventare ''."""
+    uid = legacy_brain
+    h = ServerHarness(tmp_path)
+    with h.store.store._conn() as conn:
+        row = conn.execute("SELECT filepath, revision FROM memories WHERE uid = ?", (uid,)).fetchone()
+    # Rimuovi sia FTS sia il file Markdown e azzera content_hash
+    (h.brain_dir / row["filepath"]).unlink()
+    with h.store.store._write() as conn:
+        conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+        conn.execute("UPDATE memories SET content_hash = '' WHERE uid = ?", (uid,))
+
+    with TestClient(h.admin_app) as admin:
+        r = _promote(admin, h, uid, status="verified", sensitivity="personal")
+        assert r.status_code == 503
+        assert r.json()["error"]["code"] == "DEGRADED"
+
+    # Nessuna mutazione SQLite e nessun file vuoto creato
+    with h.store.store._conn() as conn:
+        rev = conn.execute("SELECT revision FROM memories WHERE uid = ?", (uid,)).fetchone()[0]
+        j_n = conn.execute("SELECT COUNT(*) FROM write_journal WHERE uid = ?", (uid,)).fetchone()[0]
+    assert rev == row["revision"]
+    assert j_n == 0
+    assert not (h.brain_dir / row["filepath"]).exists()
+
+    # Anche con una riga journal `committed` ma FTS mancante, il recovery NON inventa '' e tiene il gate chiuso
+    with h.store.store._write() as conn:
+        conn.execute(
+            "INSERT INTO write_journal (tx_id, op, target_path, temp_path, state, created_at, "
+            "target_rel, temp_name, uid, file_hash) VALUES ('tx-no-source', 'promote', '', '', "
+            "'committed', '2026-12-08T00:00:00Z', ?, '', ?, ?)",
+            (row["filepath"], uid, sha256_hex(b"anything")),
+        )
+    reopened = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened.integrity_status()["open"] is False
+    assert not (h.brain_dir / row["filepath"]).exists()
+
+
+def test_runtime_finalization_failure_returns_503_and_reopen_recovers_deterministically(tmp_path, legacy_brain):
+    """Se la finalizzazione fallisce dopo il COMMIT SQLite, l'handler risponde 503 (mai 200),
+    chiude il gate, e la riapertura dello store completa deterministcamente la proiezione."""
+    uid = legacy_brain
+    h = ServerHarness(tmp_path)
+    with h.store.store._conn() as conn:
+        row0 = conn.execute("SELECT filepath, revision FROM memories WHERE uid = ?", (uid,)).fetchone()
+
+    with patch.object(h.store, "_finalize_journal_row", side_effect=OSError("simulated disk error")):
+        with TestClient(h.admin_app) as admin:
+            r = _promote(admin, h, uid, status="verified", sensitivity="personal")
+    assert r.status_code == 503
+    err = r.json()["error"]
+    assert err["code"] == "DEGRADED"
+    assert err.get("committed") is True
+    assert err.get("tx_id")
+    assert h.store.integrity_status()["open"] is False
+
+    # SQLite ha fatto commit e il journal è `committed`
+    with h.store.store._conn() as conn:
+        j_state = conn.execute("SELECT state FROM write_journal WHERE uid = ? AND op = 'promote'", (uid,)).fetchone()[0]
+        rev = conn.execute("SELECT revision FROM memories WHERE uid = ?", (uid,)).fetchone()[0]
+    assert j_state == "committed"
+    assert rev == row0["revision"] + 1
+
+    # Risolto l'errore I/O, la riapertura dello store completa la proiezione e riapre il gate
+    reopened = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened.integrity_status()["open"] is True
+    with reopened.store._conn() as conn:
+        j_after = conn.execute("SELECT state FROM write_journal WHERE uid = ? AND op = 'promote'", (uid,)).fetchone()[0]
+        row_after = conn.execute("SELECT * FROM memories WHERE uid = ?", (uid,)).fetchone()
+    assert j_after == "done"
+    assert (h.brain_dir / row0["filepath"]).read_text(encoding="utf-8") == reopened._render_projection(
+        row_after, "versione C legacy"
+    )

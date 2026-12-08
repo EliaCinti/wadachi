@@ -116,6 +116,32 @@ def render_memory_file(meta: dict, content: str) -> str:
     return "\n".join(lines) + "\n\n" + content
 
 
+def extract_projection_content(raw_bytes: bytes) -> str:
+    """Estrae il corpo testuale di una proiezione Markdown preservando i byte esatti (R5-01).
+
+    Inverso esatto di `render_memory_file(meta, content).encode("utf-8")`:
+    - decodifica UTF-8 direttamente dai byte (nessuna normalizzazione CRLF→LF);
+    - non esegue `.strip()` sul corpo (preserva spazi iniziali, CRLF interni,
+      newline finali e separatori `---` presenti dentro il contenuto).
+    """
+    text = raw_bytes.decode("utf-8")
+    if text.startswith("---\n"):
+        pos = 4
+        while pos <= len(text):
+            nl = text.find("\n", pos)
+            if nl == -1:
+                if text[pos:] == "---":
+                    return ""
+                break
+            if text[pos:nl] == "---":
+                body_start = nl + 1
+                if text[body_start : body_start + 1] == "\n":
+                    body_start += 1
+                return text[body_start:]
+            pos = nl + 1
+    return parse_memory_file(text).content
+
+
 def backfill_file(path, db_meta: dict) -> bool:
     """Riscrive un file nel formato canonico usando i metadata del DB.
 

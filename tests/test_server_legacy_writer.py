@@ -450,3 +450,105 @@ def test_legitimately_empty_document_distinguished_from_missing_source(tmp_path)
                 (row["id"],),
             ).fetchone()[0]
         assert parse_memory_file(last_ver).content == ""
+
+
+# ── R5-01: preservazione esatta dei byte del contenuto nel recupero da proiezione integra ──
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "testo",
+        "    esempio indentato",
+        "prima\r\nseconda",
+        "ultima riga\n",
+        "\nprima riga\n\n---\n\ndopo separatore\n",
+    ],
+    ids=["semplice", "markdown-indentato", "crlf", "newline-finale", "separatore-interno"],
+)
+def test_r5_01_backfill_preserves_exact_content_bytes_from_intact_projection(tmp_path, content):
+    """R5-01: la ricostruzione FTS al riavvio da proiezione integra preserva spazi esterni,
+    CRLF interni e newline finali; una modifica anche di un solo byte di whitespace resta rifiutata."""
+    h = ServerHarness(tmp_path)
+    lease = h.make_lease(grants=[{
+        "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    with TestClient(h.op_app) as op:
+        c = op.post(
+            "/v1/memories",
+            headers={**hdrs, "Idempotency-Key": "ik-r5-01-backfill"},
+            json={"namespace": "task/t1", "title": "Nota R5-01", "content": content, "sensitivity": "internal"},
+        )
+        assert c.status_code == 201
+        uid = c.json()["data"]["uid"]
+
+    with h.store.store._write() as conn:
+        row = conn.execute("SELECT filepath, content_hash FROM memories WHERE uid = ?", (uid,)).fetchone()
+        assert row["content_hash"] == sha256_hex(content.encode("utf-8"))
+        conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+
+    reopened = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened.integrity_status()["open"] is True, reopened.integrity_status()
+    with reopened.store._conn() as conn:
+        fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+    assert fts is not None
+    assert fts["content"] == content
+
+    # Controllo negativo: alterare anche un solo carattere su disco resta rifiutato fail-closed
+    proj = h.brain_dir / row["filepath"]
+    proj.write_bytes(proj.read_bytes() + b" ")
+    with reopened.store._write() as conn:
+        conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+    reopened_bad = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened_bad.integrity_status()["open"] is False
+    with reopened_bad.store._conn() as conn:
+        assert conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone() is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["    esempio indentato", "prima\r\nseconda", "ultima riga\n"],
+    ids=["markdown-indentato", "crlf", "newline-finale"],
+)
+def test_r5_01_patch_recovery_preserves_exact_content_bytes_when_fts_missing(tmp_path, content):
+    """R5-01: `PATCH` (con o senza nuovo `content`) con FTS assente e proiezione integra
+    recupera esattamente i byte originali verificati contro `content_hash`."""
+    h = ServerHarness(tmp_path)
+    lease = h.make_lease(grants=[{
+        "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    with TestClient(h.op_app) as op:
+        c = op.post(
+            "/v1/memories",
+            headers={**hdrs, "Idempotency-Key": "ik-r5-01-patch"},
+            json={"namespace": "task/t1", "title": "Nota R5-01 PATCH", "content": content, "sensitivity": "internal"},
+        )
+        assert c.status_code == 201
+        uid = c.json()["data"]["uid"]
+
+        # 1) PATCH solo tag con FTS assente: preserva i byte esatti
+        with h.store.store._write() as conn:
+            row = conn.execute("SELECT id, filepath FROM memories WHERE uid = ?", (uid,)).fetchone()
+            conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+        r_tags = op.patch(f"/v1/memories/{uid}", headers=hdrs, json={"expected_revision": 1, "tags": ["r5"]})
+        assert r_tags.status_code == 200
+        with h.store.store._conn() as conn:
+            fts1 = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+        assert fts1 is not None and fts1["content"] == content
+
+        # 2) PATCH sostitutivo con FTS assente: archivia in `memory_versions` i byte originali esatti
+        with h.store.store._write() as conn:
+            conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+        r_rep = op.patch(
+            f"/v1/memories/{uid}",
+            headers=hdrs,
+            json={"expected_revision": 2, "content": "nuovo contenuto"},
+        )
+        assert r_rep.status_code == 200
+        with h.store.store._conn() as conn:
+            last_ver = conn.execute(
+                "SELECT content FROM memory_versions WHERE memory_id = ? ORDER BY id DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()[0]
+        assert last_ver.split("\n---\n\n", 1)[1] == content

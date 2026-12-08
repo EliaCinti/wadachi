@@ -57,7 +57,7 @@ from wadachi.acl import (
     validate_namespace,
 )
 from wadachi.auth import AuthError, LeaseClaims
-from wadachi.mdio import parse_memory_file, render_memory_file
+from wadachi.mdio import extract_projection_content, parse_memory_file, render_memory_file
 from wadachi.search import _FASTEMBED_AVAILABLE, cosine_similarity, embed_text
 from wadachi.server_durability import (
     IntegrityError,
@@ -376,12 +376,12 @@ class ServerStore:
                 if sha256_hex(fts_content.encode("utf-8")) != stored_hash:
                     raise ApiError(503, "DEGRADED", f"contenuto canonico non verificabile per {uid}")
                 return fts_content, stored_hash
-            # R4-02: FTS assente con content_hash noto → verifica la proiezione su disco contro il digest
+            # R4-02 / R5-01: FTS assente con content_hash noto → verifica i byte esatti della proiezione su disco
             try:
                 fp = resolve_inside(self.brain_dir, _posix_rel(row["filepath"]))
                 if not fp.is_file() or fp.is_symlink():
                     raise ApiError(503, "DEGRADED", f"contenuto canonico non verificabile per {uid}")
-                disk_content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+                disk_content = extract_projection_content(fp.read_bytes())
             except (IntegrityError, OSError, UnicodeDecodeError) as exc:
                 raise ApiError(503, "DEGRADED", f"contenuto canonico non verificabile per {uid}") from exc
             if sha256_hex(disk_content.encode("utf-8")) != stored_hash:
@@ -401,7 +401,7 @@ class ServerStore:
         if not fp.is_file() or fp.is_symlink():
             raise ApiError(503, "DEGRADED", f"fonte canonica assente per record legacy {uid}")
         try:
-            disk_content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+            disk_content = extract_projection_content(fp.read_bytes())
         except (OSError, UnicodeDecodeError) as exc:
             raise ApiError(503, "DEGRADED", f"fonte canonica illeggibile per record legacy {uid}") from exc
         if fts is not None and (fts["content"] or "") != disk_content:
@@ -825,7 +825,7 @@ class ServerStore:
                         self._gate_reasons.append(f"backfill FTS rifiutato: file canonico assente per {uid}")
                     continue
                 try:
-                    disk_content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+                    disk_content = extract_projection_content(fp.read_bytes())
                 except (OSError, UnicodeDecodeError) as exc:
                     if not has_fts and has_hash:
                         self._gate_reasons.append(f"backfill FTS rifiutato: file illeggibile per {uid} ({exc})")
@@ -1762,7 +1762,7 @@ class ServerStore:
             raise ApiError(404, "NOT_FOUND", "risorsa non trovata")
 
         fp = self.brain_dir / _posix_rel(row["filepath"])
-        content = parse_memory_file(fp.read_text(encoding="utf-8")).content if fp.exists() else ""
+        content = extract_projection_content(fp.read_bytes()) if fp.exists() else ""
 
         self.record_audit(
             actor=lease.sub, peer_uid_role=peer_uid_role, lease_id=lease.jti,
@@ -2936,7 +2936,7 @@ class ServerStore:
         Si riapre solo con una riclassificazione autorevole dal canale admin."""
         raw = v["sensitivity"]
         sens = raw if isinstance(raw, str) and raw in SENSITIVITY_ORDER else "excluded"
-        return sens, parse_memory_file(v["content"]).content
+        return sens, extract_projection_content((v["content"] or "").encode("utf-8"))
 
     def scoped_history(self, lease: LeaseClaims, *, uid: str, peer_uid_role: str, request_id: str) -> dict[str, Any]:
         """Storia delle modifiche: solo date, e solo delle versioni la cui etichetta
@@ -3315,7 +3315,7 @@ class ServerStore:
             for m in mems:
                 m.pop("embedding", None)
                 fp = self.brain_dir / _posix_rel(m["filepath"])
-                m["content"] = parse_memory_file(fp.read_text(encoding="utf-8")).content if fp.exists() else ""
+                m["content"] = extract_projection_content(fp.read_bytes()) if fp.exists() else ""
                 fh.write(json.dumps(m, ensure_ascii=False, sort_keys=True) + "\n")
 
         tomb_path = out_dir / "tombstones.jsonl"
@@ -3361,6 +3361,6 @@ class ServerStore:
         d = dict(row)
         d.pop("embedding", None)
         fp = self.brain_dir / _posix_rel(row["filepath"])
-        d["content"] = parse_memory_file(fp.read_text(encoding="utf-8")).content if fp.exists() else ""
+        d["content"] = extract_projection_content(fp.read_bytes()) if fp.exists() else ""
         d["versions"] = versions
         return d

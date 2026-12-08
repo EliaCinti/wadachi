@@ -322,3 +322,72 @@ def test_go_wire_fixtures_execute_end_to_end(tmp_path):
     # 5. resume
     tok, cmd = _rebase(cmds["resume"])
     assert ad.post(_path(cmds["resume"]), headers=_bearer(tok), json=cmd).status_code == 200
+
+
+# ── R3-02: confronto esatto dei tempi JWS (nessun troncamento al secondo) ──
+
+def test_exact_timestamp_equality_accepts_equivalent_utc_and_rejects_subsecond_drift(tmp_path):
+    """R3-02: accetta rappresentazioni UTC esatte equivalenti, rifiuta drift frazionario e naive."""
+    from datetime import datetime, timezone
+
+    from wadachi.auth import AuthError, extract_signed_command
+
+    t0 = 1796544000  # 2026-12-06T08:00:00Z
+    dt_utc = datetime.fromtimestamp(t0, tz=timezone.utc)
+    iso_z = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    iso_off0 = dt_utc.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    iso_off1 = datetime.fromtimestamp(t0 + 3600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+01:00")
+    iso_zero_ms = dt_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    iso_half_s = dt_utc.strftime("%Y-%m-%dT%H:%M:%S.500Z")
+    iso_naive = dt_utc.strftime("%Y-%m-%dT%H:%M:%S")
+
+    base_hb = {
+        "iss": "paios-sovereign", "aud": "wadachi-admin", "sub": "paios-supervisor",
+        "iat": t0, "nbf": t0, "exp": t0 + 60,
+        "seq": 1, "state": "RUNNING", "min_valid_epoch": 1, "policy_version": "pol-1",
+    }
+
+    # Rappresentazioni esatte equivalenti → accettate
+    for ok_val in (t0, iso_z, iso_off0, iso_off1, iso_zero_ms):
+        cmd = extract_signed_command({**base_hb, "issued_at": ok_val}, "heartbeat")
+        assert cmd["issued_at"] == ok_val
+
+    # Drift sub-secondo o stringa naive → 400 INVALID_PAYLOAD
+    for bad_val in (t0 + 0.5, t0 - 0.1, iso_half_s, iso_naive, float("nan"), float("inf")):
+        with pytest.raises(AuthError) as ei:
+            extract_signed_command({**base_hb, "issued_at": bad_val}, "heartbeat")
+        assert ei.value.status_code == 400
+
+    # STOP con clock sfasato (-1h) ma stringhe UTC esatte → accettato; +0.5s su expires_at → 400
+    h = ServerHarness(tmp_path)
+    ad = TestClient(h.admin_app)
+    t_past = int(time.time()) - 3600
+    t_past_exp = t_past + 60
+    dt_p = datetime.fromtimestamp(t_past, tz=timezone.utc)
+    dt_pe = datetime.fromtimestamp(t_past_exp, tz=timezone.utc)
+
+    stop_bad = {
+        "iss": "paios-sovereign", "aud": "wadachi-admin", "sub": "paios-sovereign",
+        "iat": t_past, "exp": t_past_exp,
+        "stop_id": "stop_drift", "nonce": "n_drift",
+        "issued_at": t_past, "expires_at": t_past_exp + 0.5, "reason": "drift",
+    }
+    assert ad.post(
+        "/v1/internal/emergency-stop",
+        headers=_bearer(_sign_raw(h.sovereign_key, stop_bad, typ="paios-emergency-stop+jwt")),
+    ).status_code == 400
+    assert h.store.current_effective_state() == "RUNNING"
+
+    stop_ok = {
+        "iss": "paios-sovereign", "aud": "wadachi-admin", "sub": "paios-sovereign",
+        "iat": t_past, "exp": t_past_exp,
+        "stop_id": "stop_exact_utc", "nonce": "n_exact",
+        "issued_at": dt_p.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expires_at": dt_pe.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "reason": "clock_skew_exact",
+    }
+    assert ad.post(
+        "/v1/internal/emergency-stop",
+        headers=_bearer(_sign_raw(h.sovereign_key, stop_ok, typ="paios-emergency-stop+jwt")),
+    ).status_code == 200
+    assert h.store.current_effective_state() == "EMERGENCY_STOP"

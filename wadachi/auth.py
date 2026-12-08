@@ -474,16 +474,35 @@ COMMAND_REQUIRED: dict[str, frozenset[str]] = {
 }
 
 
-def _as_epoch_seconds(value: Any, field: str) -> int:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return int(value)
-    if isinstance(value, str) and value:
-        from datetime import datetime
+def _as_exact_epoch(value: Any, field: str):
+    """R3-02: converte un istante in `Decimal` esatto (secondi da epoch UTC) senza troncare.
 
+    Accetta:
+      - `int` (non `bool`)
+      - `float` finito (conservando la parte frazionaria per rilevare drift sub-secondo)
+      - stringa RFC 3339 / ISO-8601 con timezone esplicita (`Z` o offset `±HH:MM`)
+    """
+    import math
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+
+    if isinstance(value, bool):
+        raise AuthError("INVALID_PAYLOAD", f"{field} non è un istante valido", 400)
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise AuthError("INVALID_PAYLOAD", f"{field} non è un istante finito", 400)
+        return Decimal(str(value))
+    if isinstance(value, str) and value:
         try:
-            return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
-            pass
+            dt = None
+        if dt is not None and dt.tzinfo is not None:
+            delta = dt.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+            whole_secs = int(delta // timedelta(seconds=1))
+            return Decimal(whole_secs) + Decimal(delta.microseconds) / Decimal(1_000_000)
     raise AuthError("INVALID_PAYLOAD", f"{field} non è un istante valido", 400)
 
 
@@ -495,13 +514,14 @@ def _require_nonempty_str(command: dict[str, Any], *fields: str) -> None:
 
 
 def extract_signed_command(payload: dict[str, Any], kind: str) -> dict[str, Any]:
-    """Il comando da applicare è il payload JWS firmato, non il body (W11-05, R2-04).
+    """Il comando da applicare è il payload JWS firmato, non il body (W11-05, R2-04, R3-02).
 
     Campi ammessi e obbligatori seguono esattamente la forma wire del contratto:
     - claim sconosciuto o mancante → 400 senza mutazioni;
-    - `issued_at`/`expires_at` devono coincidere internamente con `iat`/`exp`
-      firmati (anche per lo STOP, che però NON viene mai confrontato con
-      l'orologio di sistema per l'asimmetria fail-safe del §3.6);
+    - `issued_at`/`expires_at` devono coincidere **esattamente** (senza
+      troncamento al secondo) con `iat`/`exp` firmati (anche per lo STOP, che
+      però NON viene mai confrontato con l'orologio di sistema per l'asimmetria
+      fail-safe del §3.6);
     - per `revocation` sono ammesse solo le 4 forme restrittive (almeno una
       valorizzata); `principals` e `task_ids` sono liste di stringhe e il cutoff
       è sempre l'`iat` firmato del JWS.
@@ -540,20 +560,22 @@ def extract_signed_command(payload: dict[str, Any], kind: str) -> dict[str, Any]
     elif kind == "resume":
         _require_nonempty_str(command, "stop_id", "nonce", "approved_by")
 
-    # Coerenza interna fra tempi applicativi e claim JWS `iat`/`exp` (senza clock check per STOP)
-    iat = payload.get("iat")
-    if not isinstance(iat, (int, float)) or isinstance(iat, bool):
+    # Coerenza interna esatta fra tempi applicativi e claim JWS `iat`/`exp` (senza clock check per STOP)
+    iat_raw = payload.get("iat")
+    if not isinstance(iat_raw, (int, float)) or isinstance(iat_raw, bool):
         raise AuthError("INVALID_PAYLOAD", "claim iat mancante o non numerico", 400)
-    if "issued_at" in command and _as_epoch_seconds(command["issued_at"], "issued_at") != int(iat):
-        raise AuthError("INVALID_PAYLOAD", "issued_at non coincide con iat firmato", 400)
+    iat_exact = _as_exact_epoch(iat_raw, "iat")
+    if "issued_at" in command and _as_exact_epoch(command["issued_at"], "issued_at") != iat_exact:
+        raise AuthError("INVALID_PAYLOAD", "issued_at non coincide esattamente con iat firmato", 400)
 
     if "expires_at" in command:
-        exp = payload.get("exp")
-        if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+        exp_raw = payload.get("exp")
+        if not isinstance(exp_raw, (int, float)) or isinstance(exp_raw, bool):
             raise AuthError("INVALID_PAYLOAD", "claim exp mancante o non numerico", 400)
-        if _as_epoch_seconds(command["expires_at"], "expires_at") != int(exp):
-            raise AuthError("INVALID_PAYLOAD", "expires_at non coincide con exp firmato", 400)
-        if int(exp) <= int(iat):
+        exp_exact = _as_exact_epoch(exp_raw, "exp")
+        if _as_exact_epoch(command["expires_at"], "expires_at") != exp_exact:
+            raise AuthError("INVALID_PAYLOAD", "expires_at non coincide esattamente con exp firmato", 400)
+        if exp_exact <= iat_exact:
             raise AuthError("INVALID_PAYLOAD", "expires_at deve essere > issued_at", 400)
 
     return command

@@ -744,6 +744,8 @@ def create_op_app(ctx: ServerContext) -> Starlette:
                     err = {"error": {"code": "DEGRADED", "message": "timeout operativo superato", "status": 503}}
                     result = {"content": [{"type": "text", "text": json.dumps(err)}], "isError": True}
             else:
+                # Passo 10 (§3.2, R3-03): X-Policy-Version prima del dispatch anche su metodi sconosciuti
+                _check_policy_header(request, lease)
                 return _rpc(rpc_id, rid, lease=lease, error={"code": -32601, "message": f"metodo non supportato: {method}"})
 
             # Doppio controllo pre-ritorno (§3.4, W03)

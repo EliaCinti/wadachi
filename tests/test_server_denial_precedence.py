@@ -180,3 +180,25 @@ def test_inflight_expiry_precedes_frozen_and_degraded_but_yields_to_emergency_st
     with pytest.raises(ApiError) as ae:
         h.store.check_operational_access(lease, is_write=False, now=after_exp)
     assert (ae.value.status_code, ae.value.code) == (503, "EMERGENCY_STOP_ACTIVE")
+
+
+def test_mcp_unknown_method_enforces_policy_header_before_dispatch(tmp_path):
+    """R3-03: su metodo MCP sconosciuto, X-Policy-Version errato -> HTTP 400; se valido -> 200/-32601."""
+    h = ServerHarness(tmp_path)
+    op = TestClient(h.op_app)
+    tok = h.make_lease(policy_version="pol-1")
+
+    r_bad = op.post(
+        "/mcp",
+        headers={**_bearer(tok), "X-Policy-Version": "pol-WRONG"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "review/unsupported"},
+    )
+    assert _err(r_bad) == (400, "INVALID_PAYLOAD")
+
+    r_ok = op.post(
+        "/mcp",
+        headers={**_bearer(tok), "X-Policy-Version": "pol-1"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "review/unsupported"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["error"]["code"] == -32601

@@ -368,7 +368,10 @@ class ServerStore:
           prima del COMMIT.
         """
         uid = row["uid"]
-        fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+        fts_rows = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchall()
+        if len(fts_rows) > 1:
+            raise ApiError(503, "DEGRADED", f"indice FTS duplicato per {uid}")
+        fts = fts_rows[0] if fts_rows else None
         stored_hash = row["content_hash"] or ""
         if stored_hash:
             if fts is not None:
@@ -786,11 +789,14 @@ class ServerStore:
         self._force_emergency_stop_corrupt()
 
     def _sync_fts_if_needed(self) -> None:
-        """Popola `memories_fts` e `content_hash` per record legacy sani o FTS da ricostruire (R3-01, R4-02).
+        """Verifica e riallinea `memories_fts` e `content_hash` all'avvio (R3-01, R4-02, R5-01, R5-02).
 
-        - Se `memories.content_hash` è già presente ma `memories_fts` manca, il contenuto su disco
-          è indicizzato SOLO se `sha256(disk_content) == content_hash`; in caso di discordanza o
-          file assente/invalido non indicizza e registra un motivo di chiusura del gate (fail-closed).
+        - Se `memories.content_hash` è già presente:
+          - se `memories_fts` contiene esattamente una riga il cui SHA-256 coincide col digest, è sano;
+          - se `memories_fts` manca, ha righe duplicate o il suo contenuto discorda da `content_hash`,
+            ricostruisce/ripara l'indice dalla proiezione Markdown su disco (byte esatti) SOLO se
+            `sha256(disk_content) == content_hash`; altrimenti registra un motivo di chiusura del
+            gate (fail-closed) senza aprire su un indice discordante.
         - Per record legacy con `content_hash` vuoto non inventa mai `''` se il file Markdown manca:
           lascia il record senza FTS/hash così ogni mutazione o recovery fallirà fail-closed.
         """
@@ -800,54 +806,73 @@ class ServerStore:
                     "SELECT uid FROM write_journal WHERE state NOT IN ('done', 'rolled_back') AND uid != ''"
                 ).fetchall()
             }
-            fts_by_uid = {
-                r["uid"]: r["content"] or ""
-                for r in conn.execute("SELECT uid, content FROM memories_fts").fetchall()
-            }
+            fts_rows_by_uid: dict[str, list[str]] = {}
+            for r in conn.execute("SELECT uid, content FROM memories_fts").fetchall():
+                fts_rows_by_uid.setdefault(r["uid"], []).append(r["content"] or "")
             rows = conn.execute("SELECT uid, title, tags, filepath, content_hash FROM memories").fetchall()
             for r in rows:
                 uid = r["uid"]
                 if uid in pending_uids:
                     continue
-                has_fts = uid in fts_by_uid
+                fts_vals = fts_rows_by_uid.get(uid, [])
+                has_fts = bool(fts_vals)
                 stored_hash = r["content_hash"] or ""
                 has_hash = bool(stored_hash)
-                if has_fts and has_hash:
+
+                if has_hash:
+                    if len(fts_vals) == 1 and sha256_hex(fts_vals[0].encode("utf-8")) == stored_hash:
+                        continue
+                    try:
+                        fp = resolve_inside(self.brain_dir, _posix_rel(r["filepath"]))
+                    except IntegrityError:
+                        self._gate_reasons.append(f"verifica FTS rifiutata: percorso non valido per {uid}")
+                        continue
+                    if not fp.is_file() or fp.is_symlink():
+                        self._gate_reasons.append(f"verifica FTS rifiutata: file canonico assente per {uid}")
+                        continue
+                    try:
+                        disk_content = extract_projection_content(fp.read_bytes())
+                    except (OSError, UnicodeDecodeError) as exc:
+                        self._gate_reasons.append(f"verifica FTS rifiutata: file illeggibile per {uid} ({exc})")
+                        continue
+                    disk_hash = sha256_hex(disk_content.encode("utf-8"))
+                    if disk_hash != stored_hash:
+                        self._gate_reasons.append(
+                            f"verifica FTS rifiutata: indice o proiezione su disco discordi da content_hash per {uid}"
+                        )
+                        continue
+                    tags_str = " ".join(json.loads(r["tags"] or "[]"))
+                    if has_fts:
+                        conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+                    conn.execute(
+                        "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
+                        (uid, r["title"], disk_content, tags_str),
+                    )
                     continue
+
+                # Record legacy con content_hash ancora vuoto
                 try:
                     fp = resolve_inside(self.brain_dir, _posix_rel(r["filepath"]))
                 except IntegrityError:
-                    if not has_fts and has_hash:
-                        self._gate_reasons.append(f"backfill FTS rifiutato: percorso non valido per {uid}")
                     continue
                 if not fp.is_file() or fp.is_symlink():
-                    if not has_fts and has_hash:
-                        self._gate_reasons.append(f"backfill FTS rifiutato: file canonico assente per {uid}")
                     continue
                 try:
                     disk_content = extract_projection_content(fp.read_bytes())
-                except (OSError, UnicodeDecodeError) as exc:
-                    if not has_fts and has_hash:
-                        self._gate_reasons.append(f"backfill FTS rifiutato: file illeggibile per {uid} ({exc})")
+                except (OSError, UnicodeDecodeError):
                     continue
                 disk_hash = sha256_hex(disk_content.encode("utf-8"))
                 if not has_fts:
-                    if has_hash and disk_hash != stored_hash:
-                        self._gate_reasons.append(
-                            f"backfill FTS rifiutato: proiezione su disco discorde da content_hash per {uid}"
-                        )
-                        continue
                     tags_str = " ".join(json.loads(r["tags"] or "[]"))
                     conn.execute(
                         "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
                         (uid, r["title"], disk_content, tags_str),
                     )
-                    if not has_hash:
-                        conn.execute(
-                            "UPDATE memories SET content_hash = ? WHERE uid = ? AND content_hash = ''",
-                            (disk_hash, uid),
-                        )
-                elif not has_hash and fts_by_uid[uid] == disk_content:
+                    conn.execute(
+                        "UPDATE memories SET content_hash = ? WHERE uid = ? AND content_hash = ''",
+                        (disk_hash, uid),
+                    )
+                elif len(fts_vals) == 1 and fts_vals[0] == disk_content:
                     conn.execute(
                         "UPDATE memories SET content_hash = ? WHERE uid = ? AND content_hash = ''",
                         (disk_hash, uid),

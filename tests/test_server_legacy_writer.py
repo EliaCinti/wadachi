@@ -552,3 +552,120 @@ def test_r5_01_patch_recovery_preserves_exact_content_bytes_when_fts_missing(tmp
                 (row["id"],),
             ).fetchone()[0]
         assert last_ver.split("\n---\n\n", 1)[1] == content
+
+
+# ── R5-02: verifica dell'indice FTS già presente contro `content_hash` prima di aprire il gate ──
+
+def test_r5_02_existing_mismatched_fts_without_verifiable_disk_keeps_gate_closed(tmp_path):
+    """R5-02: se `memories_fts` esiste ma il suo digest discorda da `memories.content_hash`
+    e manca una proiezione integra su disco che confermi `content_hash`, il gate resta chiuso."""
+    h = ServerHarness(tmp_path)
+    lease = h.make_lease(grants=[{
+        "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    with TestClient(h.op_app) as op:
+        c = op.post(
+            "/v1/memories",
+            headers={**hdrs, "Idempotency-Key": "ik-r5-02-closed"},
+            json={"namespace": "task/t1", "title": "Nota R5-02", "content": "revisione canonica", "sensitivity": "internal"},
+        )
+        assert c.status_code == 201
+        uid = c.json()["data"]["uid"]
+
+    with h.store.store._write() as conn:
+        row = conn.execute("SELECT filepath, content_hash FROM memories WHERE uid = ?", (uid,)).fetchone()
+        proj = h.brain_dir / row["filepath"]
+        proj.write_bytes(proj.read_bytes().replace(b"revisione canonica", b"altra revisione"))
+        conn.execute("UPDATE memories_fts SET content = ? WHERE uid = ?", ("altra revisione", uid))
+
+    reopened = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened.integrity_status()["open"] is False
+
+    # Anche eliminando il file su disco con FTS discordante il gate resta chiuso
+    proj.unlink()
+    reopened_missing = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened_missing.integrity_status()["open"] is False
+
+
+def test_r5_02_existing_mismatched_fts_repaired_from_verified_intact_projection(tmp_path):
+    """R5-02: se `memories_fts` è corrotto ma la proiezione Markdown su disco coincide
+    byte per byte con `content_hash`, la riapertura ripara FTS e apre il gate; un indice
+    già sano riapre normalmente (controllo positivo)."""
+    canonical = "    revisione canonica\r\n"
+    h = ServerHarness(tmp_path)
+    lease = h.make_lease(grants=[{
+        "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    with TestClient(h.op_app) as op:
+        c = op.post(
+            "/v1/memories",
+            headers={**hdrs, "Idempotency-Key": "ik-r5-02-repair"},
+            json={"namespace": "task/t1", "title": "Nota R5-02 Repair", "content": canonical, "sensitivity": "internal"},
+        )
+        assert c.status_code == 201
+        uid = c.json()["data"]["uid"]
+
+    # Corrompi solo memories_fts mantenendo intatta la proiezione su disco
+    with h.store.store._write() as conn:
+        conn.execute("UPDATE memories_fts SET content = ? WHERE uid = ?", ("altra revisione", uid))
+
+    repaired = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert repaired.integrity_status()["open"] is True, repaired.integrity_status()
+    with repaired.store._conn() as conn:
+        rows = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["content"] == canonical
+
+    # Controllo positivo: riapertura successiva con indice sano
+    healthy = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert healthy.integrity_status()["open"] is True
+
+
+def test_r5_02_duplicate_fts_rows_rejected_or_deduplicated_against_digest(tmp_path):
+    """R5-02: righe duplicate in `memories_fts` per lo stesso `uid` (una divergente)
+    non bypassano il controllo digest: chiudono il gate senza fonte verificabile e vengono
+    bonificate a una sola riga coerente quando la proiezione su disco è integra."""
+    h = ServerHarness(tmp_path)
+    lease = h.make_lease(grants=[{
+        "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    with TestClient(h.op_app) as op:
+        c = op.post(
+            "/v1/memories",
+            headers={**hdrs, "Idempotency-Key": "ik-r5-02-dup"},
+            json={"namespace": "task/t1", "title": "Nota Dup", "content": "testo canonico", "sensitivity": "internal"},
+        )
+        assert c.status_code == 201
+        uid = c.json()["data"]["uid"]
+
+    with h.store.store._write() as conn:
+        row = conn.execute("SELECT filepath FROM memories WHERE uid = ?", (uid,)).fetchone()
+        # Inserisci una riga divergente prima/dopo quella buona
+        conn.execute(
+            "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
+            (uid, "Nota Dup", "contenuto spurio", ""),
+        )
+        # Re-inserisci anche una copia buona come ultima riga per verificare che il dict non nasconda quella spuria
+        conn.execute(
+            "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
+            (uid, "Nota Dup", "testo canonico", ""),
+        )
+
+    proj = h.brain_dir / row["filepath"]
+    saved_md = proj.read_bytes()
+    proj.write_bytes(saved_md.replace(b"testo canonico", b"disco alterato"))
+
+    reopened_bad = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened_bad.integrity_status()["open"] is False
+
+    # Ripristinata la proiezione integra, deduplica a una sola riga coerente e apre il gate
+    proj.write_bytes(saved_md)
+    reopened_ok = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened_ok.integrity_status()["open"] is True
+    with reopened_ok.store._conn() as conn:
+        rows = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["content"] == "testo canonico"

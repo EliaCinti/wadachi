@@ -106,6 +106,7 @@ class ServerHarness:
         return self.store.apply_heartbeat(
             {
                 "seq": self._hb_seq,
+                "issued_at": int(time.time()),
                 "state": state,
                 "min_valid_epoch": min_valid_epoch,
                 "policy_version": policy_version,
@@ -163,25 +164,40 @@ class ServerHarness:
     # Il body, se presente, deve coincidere canonicamente con `command`.
 
     def make_revocation_token(
-        self, *, plane: str = "op", key: KeyPair | None = None, command: dict[str, Any] | None = None
+        self,
+        *,
+        plane: str = "op",
+        key: KeyPair | None = None,
+        command: dict[str, Any] | None = None,
+        iat: int | None = None,
+        exp: int | None = None,
     ) -> str:
         now = int(time.time())
+        t_iat = now if iat is None else int(iat)
+        t_exp = (now + 60) if exp is None else int(exp)
         k = key or (self.broker_key if plane == "op" else self.sovereign_key)
         iss = "paios-broker" if plane == "op" else "paios-sovereign"
         aud = "wadachi-v1" if plane == "op" else "wadachi-admin"
         return k.sign(
-            {"iss": iss, "aud": aud, "sub": iss, "iat": now, "nbf": now, "exp": now + 60, **(command or {})},
+            {"iss": iss, "aud": aud, "sub": iss, "iat": t_iat, "nbf": t_iat, "exp": t_exp, **(command or {})},
             typ="paios-revocation+jwt",
         )
 
     def make_heartbeat_token(
-        self, *, key: KeyPair | None = None, command: dict[str, Any] | None = None
+        self,
+        *,
+        key: KeyPair | None = None,
+        command: dict[str, Any] | None = None,
+        iat: int | None = None,
     ) -> str:
-        now = int(time.time())
+        now = int(time.time()) if iat is None else int(iat)
+        cmd = dict(command) if command is not None else {}
+        if command is not None and "issued_at" not in cmd:
+            cmd["issued_at"] = now
         return (key or self.sovereign_key).sign(
             {
                 "iss": "paios-sovereign", "aud": "wadachi-admin", "sub": "paios-supervisor",
-                "iat": now, "nbf": now, "exp": now + 60, **(command or {}),
+                "iat": now, "nbf": now, "exp": now + 60, **cmd,
             },
             typ="paios-heartbeat+jwt",
         )
@@ -190,18 +206,27 @@ class ServerHarness:
         self,
         *,
         exp_offset: int = 60,
+        iat_offset: int | None = None,
         key: KeyPair | None = None,
         command: dict[str, Any] | None = None,
     ) -> str:
         now = int(time.time())
+        t_exp = now + exp_offset
+        t_iat = (now + iat_offset) if iat_offset is not None else min(now - 10, t_exp - 60)
+        cmd = dict(command) if command is not None else {}
+        if command is not None:
+            cmd.setdefault("nonce", f"nonce_{uuid7()}")
+            cmd.setdefault("issued_at", t_iat)
+            cmd.setdefault("expires_at", t_exp)
+            cmd.setdefault("reason", "test_emergency_stop")
         return (key or self.sovereign_key).sign(
             {
                 "iss": "paios-sovereign",
                 "aud": "wadachi-admin",
                 "sub": "paios-sovereign",
-                "iat": now - 10,
-                "exp": now + exp_offset,
-                **(command or {}),
+                "iat": t_iat,
+                "exp": t_exp,
+                **cmd,
             },
             typ="paios-emergency-stop+jwt",
         )
@@ -224,6 +249,8 @@ class ServerHarness:
                 "approved_by": "owner",
                 "stop_id": stop_id,
                 "nonce": nonce,
+                "issued_at": now,
+                "expires_at": now + ttl,
                 "amr": amr if amr is not None else ["step_up"],
                 "iat": now,
                 "nbf": now,

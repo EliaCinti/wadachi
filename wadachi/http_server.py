@@ -603,6 +603,7 @@ def create_op_app(ctx: ServerContext) -> Starlette:
                 ctx.store.apply_revocations,
                 command, actor=str(claims.get("sub") or "paios-broker"),
                 peer_uid_role="paios-broker", request_id=rid,
+                revoked_at=int(claims["iat"]),
             )
             return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
         except PermissionError:
@@ -856,6 +857,7 @@ def create_admin_app(ctx: ServerContext) -> Starlette:
                 ctx.store.apply_revocations,
                 command, actor=str(claims.get("sub") or "paios-supervisor"),
                 peer_uid_role="paios-supervisor", request_id=rid,
+                revoked_at=int(claims["iat"]),
             )
             return JSONResponse({"request_id": rid, "data": res}, headers={"X-Request-Id": rid})
         except PermissionError:

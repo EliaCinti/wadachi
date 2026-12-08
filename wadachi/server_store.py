@@ -984,9 +984,15 @@ class ServerStore:
         actor: str,
         peer_uid_role: str,
         request_id: str = "",
+        revoked_at: int | None = None,
     ) -> dict[str, Any]:
-        """Applica le 4 forme restrittive di revoca in RAM (subito) e SQLite (§3.3)."""
-        allowed_keys = {"lease_ids", "principals", "task_ids", "min_valid_epoch", "revoked_at", "reason"}
+        """Applica le 4 forme restrittive di revoca in RAM (subito) e SQLite (§3.3, R2-04).
+
+        Il payload ammette SOLO `lease_ids`, `principals`, `task_ids`, `min_valid_epoch`.
+        Il cutoff `revoked_at` viene dall'`iat` firmato del JWS (passato come argomento
+        keyword-only dagli handler HTTP).
+        """
+        allowed_keys = {"lease_ids", "principals", "task_ids", "min_valid_epoch"}
         extra_keys = set(payload.keys()) - allowed_keys
         if extra_keys:
             raise ApiError(400, "INVALID_PAYLOAD", f"campi revoca non ammessi: {sorted(extra_keys)}")
@@ -995,12 +1001,10 @@ class ServerStore:
         principals = payload.get("principals") or []
         task_ids = payload.get("task_ids") or []
         new_epoch = payload.get("min_valid_epoch")
-        reason = str(payload.get("reason") or "")[:200]
         if not all(isinstance(x, list) for x in (lease_ids, principals, task_ids)):
             raise ApiError(400, "INVALID_PAYLOAD", "lease_ids, principals e task_ids devono essere liste")
 
-        raw_rev_at = payload.get("revoked_at")
-        revoked_at = int(time.time()) if raw_rev_at in (None, "") else self._parse_instant(raw_rev_at, "revoked_at")
+        eff_revoked_at = int(time.time()) if revoked_at is None else int(revoked_at)
 
         if new_epoch is not None:
             if not isinstance(new_epoch, int) or isinstance(new_epoch, bool) or new_epoch < 0:
@@ -1012,25 +1016,19 @@ class ServerStore:
         for lid in lease_ids:
             if not isinstance(lid, str) or not lid:
                 raise ApiError(400, "INVALID_PAYLOAD", "lease_id non valido")
-            lease_entries.append((lid, revoked_at + 30 + 900 + 30))
+            lease_entries.append((lid, eff_revoked_at + 30 + 900 + 30))
         principal_entries: list[tuple[str, int, int]] = []
         for entry in principals:
-            if isinstance(entry, str) and entry:
-                sub, e_ts = entry, revoked_at
-            elif isinstance(entry, dict) and isinstance(entry.get("sub"), str) and entry["sub"]:
-                if set(entry) - {"sub", "revoked_at"}:
-                    raise ApiError(400, "INVALID_PAYLOAD", "campi non ammessi in principal")
-                raw = entry.get("revoked_at")
-                e_ts = revoked_at if raw in (None, "") else self._parse_instant(raw, "principals.revoked_at")
-                sub = entry["sub"]
-            else:
-                raise ApiError(400, "INVALID_PAYLOAD", "principal non valido")
-            principal_entries.append((sub, e_ts, e_ts + 900 + 30))
+            if not isinstance(entry, str) or not entry:
+                raise ApiError(400, "INVALID_PAYLOAD", "principal deve essere una stringa non vuota")
+            principal_entries.append((entry, eff_revoked_at, eff_revoked_at + 900 + 30))
         task_entries: list[tuple[str, int, int]] = []
         for tid in task_ids:
             if not isinstance(tid, str) or not tid:
                 raise ApiError(400, "INVALID_PAYLOAD", "task_id non valido")
-            task_entries.append((tid, revoked_at, revoked_at + 900 + 30))
+            task_entries.append((tid, eff_revoked_at, eff_revoked_at + 900 + 30))
+        if not lease_entries and not principal_entries and not task_entries and new_epoch is None:
+            raise ApiError(400, "INVALID_PAYLOAD", "revoca senza alcuna forma restrittiva")
 
         with self._control_lock:
             with self._state_lock:
@@ -1045,11 +1043,11 @@ class ServerStore:
             now_iso = _utcnow()
             with self.store._write() as conn:
                 for lid, exp_at in lease_entries:
-                    self._upsert_revocation(conn, "lease", lid, revoked_at, exp_at, reason)
+                    self._upsert_revocation(conn, "lease", lid, eff_revoked_at, exp_at, "")
                 for sub, rev_at, exp_at in principal_entries:
-                    self._upsert_revocation(conn, "principal", sub, rev_at, exp_at, reason)
+                    self._upsert_revocation(conn, "principal", sub, rev_at, exp_at, "")
                 for tid, rev_at, exp_at in task_entries:
-                    self._upsert_revocation(conn, "task", tid, rev_at, exp_at, reason)
+                    self._upsert_revocation(conn, "task", tid, rev_at, exp_at, "")
                 if new_epoch is not None:
                     self._persist_epoch_monotone(conn, ram_epoch, now_iso)
                 self._append_audit_in_tx(
@@ -1084,16 +1082,16 @@ class ServerStore:
             raise ApiError(400, "INVALID_PAYLOAD", f"campi heartbeat non ammessi: {sorted(extra)}")
         seq = payload.get("seq")
         state = payload.get("state")
-        min_epoch = payload.get("min_valid_epoch", 0)
-        pol_ver = payload.get("policy_version") or ""
+        min_epoch = payload.get("min_valid_epoch")
+        pol_ver = payload.get("policy_version")
         if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
             raise ApiError(400, "INVALID_PAYLOAD", "seq heartbeat non valido")
         if state not in _VALID_SUPERVISOR_STATES:
             raise ApiError(400, "INVALID_PAYLOAD", f"state heartbeat non valido: {state!r}")
         if not isinstance(min_epoch, int) or isinstance(min_epoch, bool) or min_epoch < 0:
             raise ApiError(400, "INVALID_PAYLOAD", "min_valid_epoch non valido")
-        if not isinstance(pol_ver, str):
-            raise ApiError(400, "INVALID_PAYLOAD", "policy_version non valida")
+        if not isinstance(pol_ver, str) or not pol_ver.strip():
+            raise ApiError(400, "INVALID_PAYLOAD", "policy_version obbligatoria")
 
         with self._control_lock:
             with self._state_lock:

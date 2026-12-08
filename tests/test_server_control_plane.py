@@ -62,8 +62,9 @@ def test_heartbeat_body_must_match_signed_command_without_mutation(tmp_path):
     # Body vuoto: vale il comando firmato. Body identico: idem.
     r = ad.post("/v1/internal/heartbeat", headers=_bearer(h.make_heartbeat_token(command=signed)))
     assert r.status_code == 200 and r.json()["data"]["seq"] == 10
-    nxt = {**signed, "seq": 11}
-    r = ad.post("/v1/internal/heartbeat", headers=_bearer(h.make_heartbeat_token(command=nxt)), json=nxt)
+    now = int(time.time())
+    nxt = {**signed, "seq": 11, "issued_at": now}
+    r = ad.post("/v1/internal/heartbeat", headers=_bearer(h.make_heartbeat_token(command=nxt, iat=now)), json=nxt)
     assert r.status_code == 200
 
 
@@ -101,8 +102,8 @@ def test_stop_and_resume_bind_body_to_signed_command(tmp_path):
     assert r.status_code == 400
     assert h.store.current_effective_state() == "RUNNING"
 
-    # Asimmetria fail-safe conservata: token scaduto da un'ora, comando firmato → 200
-    tok_old = h.make_emergency_stop_token(exp_offset=-3600, command={"stop_id": "stop_A", "issued_at": 1})
+    # Asimmetria fail-safe conservata: token scaduto da un'ora (coerente internamente) → 200
+    tok_old = h.make_emergency_stop_token(exp_offset=-3600, command={"stop_id": "stop_A"})
     r = ad.post("/v1/internal/emergency-stop", headers=_bearer(tok_old))
     assert r.status_code == 200
     assert h.store.current_effective_state() == "EMERGENCY_STOP"
@@ -143,15 +144,15 @@ def test_out_of_order_and_duplicate_revocations_survive_restart(tmp_path):
         "other": h.make_lease(sub="agent:q", task_id="task_U"),
     }
 
-    def revoke(cmd):
-        tok = h.make_revocation_token(plane="op", command=cmd)
+    def revoke(cmd, iat_ts: int):
+        tok = h.make_revocation_token(plane="op", command=cmd, iat=iat_ts, exp=now + 60)
         assert op.post("/v1/internal/revocations", headers=_bearer(tok)).status_code == 200
 
     # Ordine di consegna: recente, duplicato del recente, poi il più vecchio per ultimo.
-    # Con una sostituzione "ultimo vince" il disco resterebbe a t_old.
-    revoke({"principals": [{"sub": "agent:p", "revoked_at": t_new}], "task_ids": ["task_T"], "revoked_at": t_new})
-    revoke({"principals": [{"sub": "agent:p", "revoked_at": t_new}], "task_ids": ["task_T"], "revoked_at": t_new})
-    revoke({"principals": [{"sub": "agent:p", "revoked_at": t_old}], "task_ids": ["task_T"], "revoked_at": t_old})
+    # Con una sostituzione "ultimo vince" il disco resterebbe a t_old (cutoff = iat firmato).
+    revoke({"principals": ["agent:p"], "task_ids": ["task_T"]}, t_new)
+    revoke({"principals": ["agent:p"], "task_ids": ["task_T"]}, t_new)
+    revoke({"principals": ["agent:p"], "task_ids": ["task_T"]}, t_old)
 
     before = _denied(op, leases)
     assert before == {"p_before_old", "p_between", "t_between"}
@@ -181,8 +182,8 @@ def test_lease_revocation_expiry_is_monotone(tmp_path):
     h = ServerHarness(tmp_path)
     op = TestClient(h.op_app)
     now = int(time.time())
-    for rev_at in (now, now - 500, now):
-        tok = h.make_revocation_token(plane="op", command={"lease_ids": ["L1"], "revoked_at": rev_at})
+    for rev_at in (now, now - 200, now):
+        tok = h.make_revocation_token(plane="op", command={"lease_ids": ["L1"]}, iat=rev_at, exp=now + 60)
         assert op.post("/v1/internal/revocations", headers=_bearer(tok)).status_code == 200
     with h.store.store._conn() as conn:
         exp = conn.execute("SELECT expires_at FROM revoked_leases WHERE kind='lease' AND target='L1'").fetchone()[0]

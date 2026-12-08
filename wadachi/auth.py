@@ -399,20 +399,22 @@ def parse_and_validate_lease(
 _REGISTERED_CLAIMS = frozenset({"iss", "aud", "sub", "iat", "nbf", "exp", "jti"})
 
 COMMAND_FIELDS: dict[str, frozenset[str]] = {
-    # §3.3: solo le quattro forme restrittive, più il cutoff e una nota
-    "revocation": frozenset({"lease_ids", "principals", "task_ids", "min_valid_epoch", "revoked_at", "reason"}),
-    # §3.5
+    # §3.3 (R2-04): SOLO le quattro forme restrittive; qualunque altro campo → 400.
+    # Il cutoff temporale `revoked_at` è sempre l'`iat` firmato del JWS.
+    "revocation": frozenset({"lease_ids", "principals", "task_ids", "min_valid_epoch"}),
+    # §3.5 (R2-04): tutti i 5 campi del contratto
     "heartbeat": frozenset({"seq", "issued_at", "state", "min_valid_epoch", "policy_version"}),
-    # §3.6
+    # §3.6 (R2-04): tutti i 5 campi del contratto
     "emergency_stop": frozenset({"stop_id", "nonce", "issued_at", "expires_at", "reason"}),
+    # §3.6 (R2-04): tutti i 6 campi del contratto
     "resume": frozenset({"stop_id", "nonce", "issued_at", "expires_at", "approved_by", "amr"}),
 }
 
 COMMAND_REQUIRED: dict[str, frozenset[str]] = {
     "revocation": frozenset(),
-    "heartbeat": frozenset({"seq", "state", "min_valid_epoch"}),
-    "emergency_stop": frozenset({"stop_id"}),
-    "resume": frozenset({"stop_id", "nonce", "approved_by", "amr"}),
+    "heartbeat": frozenset({"seq", "issued_at", "state", "min_valid_epoch", "policy_version"}),
+    "emergency_stop": frozenset({"stop_id", "nonce", "issued_at", "expires_at", "reason"}),
+    "resume": frozenset({"stop_id", "nonce", "issued_at", "expires_at", "approved_by", "amr"}),
 }
 
 
@@ -429,13 +431,24 @@ def _as_epoch_seconds(value: Any, field: str) -> int:
     raise AuthError("INVALID_PAYLOAD", f"{field} non è un istante valido", 400)
 
 
-def extract_signed_command(payload: dict[str, Any], kind: str) -> dict[str, Any]:
-    """Il comando da applicare è il payload JWS firmato, non il body (W11-05, §3.3 "corpo firmato").
+def _require_nonempty_str(command: dict[str, Any], *fields: str) -> None:
+    for f in fields:
+        v = command.get(f)
+        if not isinstance(v, str) or not v.strip():
+            raise AuthError("INVALID_PAYLOAD", f"{f} deve essere una stringa non vuota", 400)
 
-    Campi ammessi e obbligatori sono fissi per tipo di comando. Un claim
-    sconosciuto → 400 senza mutazioni. `issued_at`/`expires_at`, se presenti,
-    devono coincidere con `iat`/`exp` (stessa firma, nessuna seconda verità),
-    tranne per lo STOP: lì l'asimmetria fail-safe del §3.6 non guarda i tempi.
+
+def extract_signed_command(payload: dict[str, Any], kind: str) -> dict[str, Any]:
+    """Il comando da applicare è il payload JWS firmato, non il body (W11-05, R2-04).
+
+    Campi ammessi e obbligatori seguono esattamente la forma wire del contratto:
+    - claim sconosciuto o mancante → 400 senza mutazioni;
+    - `issued_at`/`expires_at` devono coincidere internamente con `iat`/`exp`
+      firmati (anche per lo STOP, che però NON viene mai confrontato con
+      l'orologio di sistema per l'asimmetria fail-safe del §3.6);
+    - per `revocation` sono ammesse solo le 4 forme restrittive (almeno una
+      valorizzata); `principals` e `task_ids` sono liste di stringhe e il cutoff
+      è sempre l'`iat` firmato del JWS.
     """
     allowed = COMMAND_FIELDS[kind]
     extra = set(payload) - allowed - _REGISTERED_CLAIMS
@@ -445,14 +458,48 @@ def extract_signed_command(payload: dict[str, Any], kind: str) -> dict[str, Any]
     missing = [k for k in sorted(COMMAND_REQUIRED[kind]) if k not in command]
     if missing:
         raise AuthError("INVALID_PAYLOAD", f"claim obbligatori mancanti nel comando {kind}: {missing}", 400)
-    if kind == "revocation" and not any(
-        k in command for k in ("lease_ids", "principals", "task_ids", "min_valid_epoch")
-    ):
-        raise AuthError("INVALID_PAYLOAD", "revoca senza alcuna forma restrittiva", 400)
-    if kind != "emergency_stop":
-        for field, claim in (("issued_at", "iat"), ("expires_at", "exp")):
-            if field in command and _as_epoch_seconds(command[field], field) != int(payload.get(claim, -1)):
-                raise AuthError("INVALID_PAYLOAD", f"{field} non coincide con {claim} firmato", 400)
+
+    if kind == "revocation":
+        has_form = False
+        for list_field in ("lease_ids", "principals", "task_ids"):
+            if list_field in command:
+                vals = command[list_field]
+                if not isinstance(vals, list) or not all(isinstance(v, str) and v for v in vals):
+                    raise AuthError("INVALID_PAYLOAD", f"{list_field} deve essere una lista di stringhe non vuote", 400)
+                if vals:
+                    has_form = True
+        if "min_valid_epoch" in command:
+            ep = command["min_valid_epoch"]
+            if not isinstance(ep, int) or isinstance(ep, bool) or ep < 0:
+                raise AuthError("INVALID_PAYLOAD", "min_valid_epoch deve essere intero >= 0", 400)
+            has_form = True
+        if not has_form:
+            raise AuthError("INVALID_PAYLOAD", "revoca senza alcuna forma restrittiva", 400)
+        return command
+
+    if kind == "heartbeat":
+        _require_nonempty_str(command, "policy_version")
+    elif kind == "emergency_stop":
+        _require_nonempty_str(command, "stop_id", "nonce", "reason")
+    elif kind == "resume":
+        _require_nonempty_str(command, "stop_id", "nonce", "approved_by")
+
+    # Coerenza interna fra tempi applicativi e claim JWS `iat`/`exp` (senza clock check per STOP)
+    iat = payload.get("iat")
+    if not isinstance(iat, (int, float)) or isinstance(iat, bool):
+        raise AuthError("INVALID_PAYLOAD", "claim iat mancante o non numerico", 400)
+    if "issued_at" in command and _as_epoch_seconds(command["issued_at"], "issued_at") != int(iat):
+        raise AuthError("INVALID_PAYLOAD", "issued_at non coincide con iat firmato", 400)
+
+    if "expires_at" in command:
+        exp = payload.get("exp")
+        if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+            raise AuthError("INVALID_PAYLOAD", "claim exp mancante o non numerico", 400)
+        if _as_epoch_seconds(command["expires_at"], "expires_at") != int(exp):
+            raise AuthError("INVALID_PAYLOAD", "expires_at non coincide con exp firmato", 400)
+        if int(exp) <= int(iat):
+            raise AuthError("INVALID_PAYLOAD", "expires_at deve essere > issued_at", 400)
+
     return command
 
 

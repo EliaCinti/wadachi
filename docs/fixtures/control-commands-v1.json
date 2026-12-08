@@ -1,0 +1,129 @@
+{
+  "contract": "wadachi-contract-v1.md",
+  "contract_version": "v1.0-frozen",
+  "contract_sha256": "8c9bf025f5592fc837904b1f3731c4a7a614142743dca8612982d64de87df63d",
+  "notes": {
+    "encoding": "Compact JWS (EdDSA / Ed25519). HTTP body must be empty or canonically identical to the command fields.",
+    "timestamps": "issued_at and expires_at may be Unix epoch integers or RFC 3339 UTC strings; they must equal the signed JWS iat and exp.",
+    "revocation_cutoff": "Revocation commands carry ONLY the four restrictive forms; revoked_at is always the signed JWS iat.",
+    "emergency_stop_asymmetry": "Emergency stop checks internal coherence (issued_at == iat, expires_at == exp, exp > iat) but never compares against wall clock."
+  },
+  "commands": {
+    "heartbeat": {
+      "endpoint": "POST /v1/internal/heartbeat",
+      "plane": "admin",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "paios-heartbeat+jwt",
+        "kid": "sovereign-2026-01"
+      },
+      "registered_claims": {
+        "iss": "paios-sovereign",
+        "aud": "wadachi-admin",
+        "sub": "paios-supervisor",
+        "iat": 1796544000,
+        "nbf": 1796544000,
+        "exp": 1796544060
+      },
+      "command": {
+        "seq": 1,
+        "issued_at": 1796544000,
+        "state": "RUNNING",
+        "min_valid_epoch": 1,
+        "policy_version": "pol-1"
+      }
+    },
+    "revocation_op": {
+      "endpoint": "POST /v1/internal/revocations",
+      "plane": "op",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "paios-revocation+jwt",
+        "kid": "broker-2026-01"
+      },
+      "registered_claims": {
+        "iss": "paios-broker",
+        "aud": "wadachi-v1",
+        "sub": "paios-broker",
+        "iat": 1796544000,
+        "nbf": 1796544000,
+        "exp": 1796544060
+      },
+      "command": {
+        "lease_ids": ["lease_01JEXAMPLE"],
+        "principals": ["agent:worker-a"],
+        "task_ids": ["task_01JEXAMPLE"],
+        "min_valid_epoch": 2
+      }
+    },
+    "revocation_admin": {
+      "endpoint": "POST /v1/internal/revocations",
+      "plane": "admin",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "paios-revocation+jwt",
+        "kid": "sovereign-2026-01"
+      },
+      "registered_claims": {
+        "iss": "paios-sovereign",
+        "aud": "wadachi-admin",
+        "sub": "paios-sovereign",
+        "iat": 1796544000,
+        "nbf": 1796544000,
+        "exp": 1796544060
+      },
+      "command": {
+        "min_valid_epoch": 3
+      }
+    },
+    "emergency_stop": {
+      "endpoint": "POST /v1/internal/emergency-stop",
+      "plane": "admin",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "paios-emergency-stop+jwt",
+        "kid": "sovereign-2026-01"
+      },
+      "registered_claims": {
+        "iss": "paios-sovereign",
+        "aud": "wadachi-admin",
+        "sub": "paios-sovereign",
+        "iat": 1796544000,
+        "nbf": 1796544000,
+        "exp": 1796544060
+      },
+      "command": {
+        "stop_id": "stop_01JEXAMPLE",
+        "nonce": "nonce_stop_01JEXAMPLE",
+        "issued_at": 1796544000,
+        "expires_at": 1796544060,
+        "reason": "owner_triggered_kill_switch"
+      }
+    },
+    "resume": {
+      "endpoint": "POST /v1/internal/resume",
+      "plane": "admin",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "paios-resume+jwt",
+        "kid": "sovereign-2026-01"
+      },
+      "registered_claims": {
+        "iss": "paios-sovereign",
+        "aud": "wadachi-admin",
+        "sub": "owner",
+        "iat": 1796544000,
+        "nbf": 1796544000,
+        "exp": 1796544060
+      },
+      "command": {
+        "stop_id": "stop_01JEXAMPLE",
+        "nonce": "nonce_resume_01JEXAMPLE",
+        "issued_at": 1796544000,
+        "expires_at": 1796544060,
+        "approved_by": "owner",
+        "amr": ["webauthn", "step_up"]
+      }
+    }
+  }
+}

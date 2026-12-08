@@ -193,8 +193,9 @@ def test_startup_degraded_until_first_heartbeat_with_epoch(tmp_path):
     assert r.json()["error"]["code"] == "DEGRADED"
 
     # Heartbeat firmato Sovereign porta min_valid_epoch = 5 → revoca emessa mentre Wadachi era spento!
-    hb_cmd = {"seq": 1, "state": "RUNNING", "min_valid_epoch": 5, "policy_version": "pol-5"}
-    hb_tok = h.make_heartbeat_token(command=hb_cmd)
+    now = int(time.time())
+    hb_cmd = {"seq": 1, "issued_at": now, "state": "RUNNING", "min_valid_epoch": 5, "policy_version": "pol-5"}
+    hb_tok = h.make_heartbeat_token(command=hb_cmd, iat=now)
     r_hb = ad.post(
         "/v1/internal/heartbeat",
         headers={"Authorization": f"Bearer {hb_tok}"},
@@ -245,14 +246,14 @@ def test_revocations_by_lease_principal_task_epoch_and_persistence_across_restar
     assert r_rev.status_code == 200
     assert op.post("/v1/search", headers={"Authorization": f"Bearer {l_id}"}, json={"query": "x"}).status_code == 401
 
-    # 3. Revoca per principal: invalida iat <= revoked_at, ma un nuovo lease (iat > revoked_at) passa
+    # 3. Revoca per principal: invalida iat <= revoked_at (iat firmato del JWS), ma un nuovo lease passa
     l_old_sub = h.make_lease(sub="agent:worker-a", iat_offset=-10)
-    rev_ts = int(time.time())
-    op.post(
+    r_p = op.post(
         "/v1/internal/revocations",
-        headers={"Authorization": f"Bearer {h.make_revocation_token(plane='op', command={"principals": [{"sub": "agent:worker-a", "revoked_at": rev_ts}]})}"},
-        json={"principals": [{"sub": "agent:worker-a", "revoked_at": rev_ts}]},
+        headers={"Authorization": f"Bearer {h.make_revocation_token(plane='op', command={'principals': ['agent:worker-a']})}"},
+        json={"principals": ["agent:worker-a"]},
     )
+    assert r_p.status_code == 200
     assert op.post("/v1/search", headers={"Authorization": f"Bearer {l_old_sub}"}, json={"query": "x"}).status_code == 401
     l_new_sub = h.make_lease(sub="agent:worker-a", iat_offset=5)
     assert op.post("/v1/search", headers={"Authorization": f"Bearer {l_new_sub}"}, json={"query": "x"}).status_code == 200
@@ -362,16 +363,14 @@ def test_heartbeat_seq_frozen_timeout_and_corrupt_state(tmp_path):
     # seq ripetuto/decrescente → 409 STALE_HEARTBEAT
     r_stale = ad.post(
         "/v1/internal/heartbeat",
-        headers={"Authorization": f"Bearer {h.make_heartbeat_token(command={"seq": 1, "state": "RUNNING", "min_valid_epoch": 1, "policy_version": "pol-1"})}"},
-        json={"seq": 1, "state": "RUNNING", "min_valid_epoch": 1, "policy_version": "pol-1"},
+        headers={"Authorization": f"Bearer {h.make_heartbeat_token(command={'seq': 1, 'state': 'RUNNING', 'min_valid_epoch': 1, 'policy_version': 'pol-1'})}"},
     )
     assert r_stale.status_code == 409
 
     # Stato FROZEN → letture 200, scritture 503 FROZEN
     r_frz = ad.post(
         "/v1/internal/heartbeat",
-        headers={"Authorization": f"Bearer {h.make_heartbeat_token(command={"seq": 2, "state": "FROZEN", "min_valid_epoch": 1, "policy_version": "pol-1"})}"},
-        json={"seq": 2, "state": "FROZEN", "min_valid_epoch": 1, "policy_version": "pol-1"},
+        headers={"Authorization": f"Bearer {h.make_heartbeat_token(command={'seq': 2, 'state': 'FROZEN', 'min_valid_epoch': 1, 'policy_version': 'pol-1'})}"},
     )
     assert r_frz.status_code == 200
     assert op.get("/v1/health").json() == {"status": "frozen"}
@@ -387,8 +386,7 @@ def test_heartbeat_seq_frozen_timeout_and_corrupt_state(tmp_path):
     # Torna RUNNING poi simula timeout heartbeat > 15s → 503 DEGRADED
     ad.post(
         "/v1/internal/heartbeat",
-        headers={"Authorization": f"Bearer {h.make_heartbeat_token(command={"seq": 3, "state": "RUNNING", "min_valid_epoch": 1, "policy_version": "pol-1"})}"},
-        json={"seq": 3, "state": "RUNNING", "min_valid_epoch": 1, "policy_version": "pol-1"},
+        headers={"Authorization": f"Bearer {h.make_heartbeat_token(command={'seq': 3, 'state': 'RUNNING', 'min_valid_epoch': 1, 'policy_version': 'pol-1'})}"},
     )
     h.store._last_heartbeat_mono -= 20.0
     r_deg = op.post("/v1/search", headers={"Authorization": f"Bearer {lease}"}, json={"query": "x"})
@@ -420,16 +418,14 @@ def test_emergency_stop_fail_safe_asymmetry_persistence_and_strict_resume(tmp_pa
     # Chiave Broker NON può attivare emergency-stop
     r_brk = ad.post(
         "/v1/internal/emergency-stop",
-        headers={"Authorization": f"Bearer {h.make_emergency_stop_token(key=h.broker_key, command={"stop_id": "stop_bad"})}"},
-        json={"stop_id": "stop_bad"},
+        headers={"Authorization": f"Bearer {h.make_emergency_stop_token(key=h.broker_key, command={'stop_id': 'stop_bad'})}"},
     )
     assert r_brk.status_code == 401
 
     # Emergency-stop con exp scaduto da 1 ora (clock sfasato) → ACCETTATO (asimmetria fail-safe §3.6!)
     r_stop = ad.post(
         "/v1/internal/emergency-stop",
-        headers={"Authorization": f"Bearer {h.make_emergency_stop_token(exp_offset=-3600, command={"stop_id": "stop_01", "reason": "incidente test"})}"},
-        json={"stop_id": "stop_01", "reason": "incidente test"},
+        headers={"Authorization": f"Bearer {h.make_emergency_stop_token(exp_offset=-3600, command={'stop_id': 'stop_01', 'reason': 'incidente test'})}"},
     )
     assert r_stop.status_code == 200
     assert op.get("/v1/health").json() == {"status": "emergency_stop"}
@@ -442,8 +438,7 @@ def test_emergency_stop_fail_safe_asymmetry_persistence_and_strict_resume(tmp_pa
     # Heartbeat RUNNING NON sblocca mai EMERGENCY_STOP!
     ad.post(
         "/v1/internal/heartbeat",
-        headers={"Authorization": f"Bearer {h.make_heartbeat_token(command={"seq": 50, "state": "RUNNING", "min_valid_epoch": 2, "policy_version": "pol-1"})}"},
-        json={"seq": 50, "state": "RUNNING", "min_valid_epoch": 2, "policy_version": "pol-1"},
+        headers={"Authorization": f"Bearer {h.make_heartbeat_token(command={'seq': 50, 'state': 'RUNNING', 'min_valid_epoch': 2, 'policy_version': 'pol-1'})}"},
     )
     assert op.get("/v1/health").json() == {"status": "emergency_stop"}
 
@@ -491,8 +486,7 @@ def test_emergency_stop_fail_safe_asymmetry_persistence_and_strict_resume(tmp_pa
     # Nuovo stop e tentativo di riusare lo STESSO nonce `nonce_valid_1` → 409 NONCE_REPLAY!
     ad2.post(
         "/v1/internal/emergency-stop",
-        headers={"Authorization": f"Bearer {h.make_emergency_stop_token(command={"stop_id": "stop_02"})}"},
-        json={"stop_id": "stop_02"},
+        headers={"Authorization": f"Bearer {h.make_emergency_stop_token(command={'stop_id': 'stop_02'})}"},
     )
     r_replay = ad2.post(
         "/v1/internal/resume",

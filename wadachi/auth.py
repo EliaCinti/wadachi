@@ -97,12 +97,20 @@ class Ed25519Keyring:
         return cls(keys, source=source)
 
     @classmethod
-    def from_file(cls, path: str | Path, *, production: bool = False) -> "Ed25519Keyring":
-        """§3.8 (W11-09): il file si apre senza seguire symlink e si controlla
+    def from_file(
+        cls,
+        path: str | Path,
+        *,
+        production: bool = False,
+        _profile: "KeyringProfile | None" = None,
+    ) -> "Ed25519Keyring":
+        """§3.8 (W11-09, R2-06): il file si apre senza seguire symlink e si controlla
         sullo stesso descrittore da cui si legge (nessuna finestra fra controllo e uso)."""
         p = Path(path)
         try:
-            data = json.loads(_read_protected_file(p, production=production).decode("utf-8"))
+            data = json.loads(
+                _read_protected_file(p, production=production, _profile=_profile).decode("utf-8")
+            )
         except KeyringError:
             raise
         except Exception as exc:
@@ -125,17 +133,73 @@ class Ed25519Keyring:
 MAX_KEYRING_BYTES = 64 * 1024
 
 
-def _read_protected_file(path: Path, *, production: bool) -> bytes:
-    """Lettura di un keyring pubblico con i controlli del §3.8.
+@dataclass(frozen=True)
+class KeyringProfile:
+    """Profilo di protezione atteso sul file keyring (§3.8, R2-06)."""
 
-    Sempre: `O_NOFOLLOW`, file regolare, nessun bit di scrittura per gruppo o
-    altri, owner root o il processo stesso, dimensione limitata.
-    Produzione: owner root (`root:wheel 0444` nel contratto) e antenati di
-    root non scrivibili da altri: l'account del servizio non può né
-    modificare il file né sostituirlo rinominando una directory.
+    uid: int
+    gid: int
+    mode: int
+
+
+# Profilo congelato dal contratto §3.8: `root:wheel 0444` (su macOS/BSD gid 0 = wheel).
+PRODUCTION_KEYRING_PROFILE = KeyringProfile(uid=0, gid=0, mode=0o444)
+
+
+def validate_keyring_stat(
+    st: Any,
+    path: Path,
+    *,
+    production: bool,
+    profile: KeyringProfile | None = None,
+) -> None:
+    """Valida i metadati `fstat` di un keyring rispetto al profilo contrattuale (§3.8, R2-06).
+
+    Funzione pura su `os.stat_result`: verificabile sia con stat sintetici
+    (`root:wheel 0444`) sia sul descrittore reale in `_read_protected_file`.
     """
     import os
     import stat as st_mod
+
+    if not st_mod.S_ISREG(st.st_mode):
+        raise KeyringError(f"keyring non è un file regolare: {path}")
+    if st.st_size > MAX_KEYRING_BYTES:
+        raise KeyringError(f"keyring troppo grande: {path}")
+
+    if production or profile is not None:
+        eff = profile if profile is not None else PRODUCTION_KEYRING_PROFILE
+        if st.st_uid != eff.uid:
+            raise KeyringError(f"owner del keyring non fidato ({st.st_uid} != {eff.uid}): {path}")
+        if st.st_gid != eff.gid:
+            raise KeyringError(f"gruppo del keyring inatteso ({st.st_gid} != {eff.gid}): {path}")
+        actual_mode = st_mod.S_IMODE(st.st_mode)
+        if actual_mode != eff.mode:
+            raise KeyringError(
+                f"modo del keyring non conforme ({oct(actual_mode)} != {oct(eff.mode)}): {path}"
+            )
+        return
+
+    if st.st_mode & (st_mod.S_IWGRP | st_mod.S_IWOTH):
+        raise KeyringError(
+            f"keyring scrivibile da gruppo o altri ({oct(st_mod.S_IMODE(st.st_mode))}): {path}"
+        )
+    if st.st_uid not in {0, os.geteuid()}:
+        raise KeyringError(f"owner del keyring non fidato ({st.st_uid}): {path}")
+
+
+def _read_protected_file(
+    path: Path,
+    *,
+    production: bool,
+    _profile: KeyringProfile | None = None,
+) -> bytes:
+    """Lettura di un keyring pubblico con i controlli del §3.8.
+
+    Sempre: `O_NOFOLLOW`, file regolare, dimensione limitata.
+    Produzione: profilo esatto `root:wheel 0444` (`PRODUCTION_KEYRING_PROFILE`)
+    e antenati fidati non scrivibili da altri.
+    """
+    import os
 
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -144,22 +208,13 @@ def _read_protected_file(path: Path, *, production: bool) -> bytes:
         raise KeyringError(f"keyring non apribile (symlink o mancante?) {path}: {exc}") from exc
     try:
         st = os.fstat(fd)
-        if not st_mod.S_ISREG(st.st_mode):
-            raise KeyringError(f"keyring non è un file regolare: {path}")
-        if st.st_mode & (st_mod.S_IWGRP | st_mod.S_IWOTH):
-            raise KeyringError(f"keyring scrivibile da gruppo o altri ({oct(st_mod.S_IMODE(st.st_mode))}): {path}")
-        allowed_owners = {0} if production else {0, os.geteuid()}
-        if st.st_uid not in allowed_owners:
-            raise KeyringError(f"owner del keyring non fidato ({st.st_uid}): {path}")
-        if production and st.st_mode & st_mod.S_IWUSR:
-            raise KeyringError(f"keyring di produzione non deve essere scrivibile (atteso 0444): {path}")
-        if st.st_size > MAX_KEYRING_BYTES:
-            raise KeyringError(f"keyring troppo grande: {path}")
+        validate_keyring_stat(st, path, production=production, profile=_profile)
         if production:
             from wadachi.uds_layout import UdsLayoutError, check_trusted_ancestors
 
+            trusted_uid = _profile.uid if _profile is not None else PRODUCTION_KEYRING_PROFILE.uid
             try:
-                check_trusted_ancestors(Path(os.path.realpath(path)), 0)
+                check_trusted_ancestors(Path(os.path.realpath(path)), trusted_uid)
             except UdsLayoutError as exc:
                 raise KeyringError(f"antenati del keyring non fidati: {exc}") from exc
         chunks = []
@@ -182,15 +237,16 @@ def load_keyring_pair(
     sovereign_path: str | Path,
     *,
     production: bool = False,
+    _profile: KeyringProfile | None = None,
 ) -> tuple["Ed25519Keyring", "Ed25519Keyring"]:
-    """Carica entrambi i ring e li verifica come coppia, oppure solleva (W11-09).
+    """Carica entrambi i ring e li verifica come coppia, oppure solleva (W11-09, R2-06).
 
     Una chiave Broker non è mai accettata per messaggi Sovereign e viceversa
     (§3.8): nessun `kid` e nessun materiale di chiave in comune. Chi chiama
     pubblica la coppia solo dopo che questa funzione è tornata.
     """
-    bk = Ed25519Keyring.from_file(broker_path, production=production)
-    sk = Ed25519Keyring.from_file(sovereign_path, production=production)
+    bk = Ed25519Keyring.from_file(broker_path, production=production, _profile=_profile)
+    sk = Ed25519Keyring.from_file(sovereign_path, production=production, _profile=_profile)
     shared_kids = set(bk.kids) & set(sk.kids)
     if shared_kids:
         raise KeyringError(f"kid presenti in entrambi i keyring: {sorted(shared_kids)}")

@@ -355,9 +355,13 @@ class ServerStore:
         return tx_id
 
     def _canonical_content_for_write(self, conn: sqlite3.Connection, row: Any) -> tuple[str, str]:
-        """Recupera contenuto canonico e SHA-256 prima di una mutazione senza mai inventare `''` (R3-01).
+        """Recupera contenuto canonico e SHA-256 prima di una mutazione senza mai inventare `''` (R3-01, R4-02).
 
-        - Se `memories.content_hash` è presente, `memories_fts` deve esistere e coincidere.
+        - Se `memories.content_hash` è presente:
+          - se `memories_fts` esiste, deve coincidere esattamente col digest;
+          - se `memories_fts` manca, può ricostruire il testo dalla proiezione Markdown su disco
+            SOLO se il file è valido, regolare e il suo digest coincide con `content_hash`
+            (distinguendo anche un documento legittimamente vuoto da una fonte mancante).
         - Se `memories.content_hash` è vuoto (record legacy pre-Server Mode), accetta
           solo una fonte canonica verificabile: file Markdown su disco (e se FTS esiste
           deve coincidere col file). Se manca una fonte verificabile → 503 DEGRADED
@@ -367,9 +371,27 @@ class ServerStore:
         fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
         stored_hash = row["content_hash"] or ""
         if stored_hash:
-            if fts is None or sha256_hex((fts["content"] or "").encode("utf-8")) != stored_hash:
+            if fts is not None:
+                fts_content = fts["content"] or ""
+                if sha256_hex(fts_content.encode("utf-8")) != stored_hash:
+                    raise ApiError(503, "DEGRADED", f"contenuto canonico non verificabile per {uid}")
+                return fts_content, stored_hash
+            # R4-02: FTS assente con content_hash noto → verifica la proiezione su disco contro il digest
+            try:
+                fp = resolve_inside(self.brain_dir, _posix_rel(row["filepath"]))
+                if not fp.is_file() or fp.is_symlink():
+                    raise ApiError(503, "DEGRADED", f"contenuto canonico non verificabile per {uid}")
+                disk_content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+            except (IntegrityError, OSError, UnicodeDecodeError) as exc:
+                raise ApiError(503, "DEGRADED", f"contenuto canonico non verificabile per {uid}") from exc
+            if sha256_hex(disk_content.encode("utf-8")) != stored_hash:
                 raise ApiError(503, "DEGRADED", f"contenuto canonico non verificabile per {uid}")
-            return fts["content"] or "", stored_hash
+            tags_str = " ".join(json.loads(row["tags"] or "[]"))
+            conn.execute(
+                "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
+                (uid, row["title"], disk_content, tags_str),
+            )
+            return disk_content, stored_hash
 
         # Record legacy con content_hash ancora vuoto: richiede fonte canonica reale su disco
         try:
@@ -378,7 +400,10 @@ class ServerStore:
             raise ApiError(503, "DEGRADED", f"percorso canonico non valido per {uid}") from exc
         if not fp.is_file() or fp.is_symlink():
             raise ApiError(503, "DEGRADED", f"fonte canonica assente per record legacy {uid}")
-        disk_content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+        try:
+            disk_content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ApiError(503, "DEGRADED", f"fonte canonica illeggibile per record legacy {uid}") from exc
         if fts is not None and (fts["content"] or "") != disk_content:
             raise ApiError(503, "DEGRADED", f"contenuto FTS e Markdown discordanti per record legacy {uid}")
         if fts is None:
@@ -761,10 +786,13 @@ class ServerStore:
         self._force_emergency_stop_corrupt()
 
     def _sync_fts_if_needed(self) -> None:
-        """Popola `memories_fts` e `content_hash` per record legacy sani (post-migrazione v4/v5, R3-01).
+        """Popola `memories_fts` e `content_hash` per record legacy sani o FTS da ricostruire (R3-01, R4-02).
 
-        Non inventa mai `''` se il file Markdown manca: lascia il record senza FTS/hash
-        così ogni mutazione o recovery fallirà in modo fail-closed.
+        - Se `memories.content_hash` è già presente ma `memories_fts` manca, il contenuto su disco
+          è indicizzato SOLO se `sha256(disk_content) == content_hash`; in caso di discordanza o
+          file assente/invalido non indicizza e registra un motivo di chiusura del gate (fail-closed).
+        - Per record legacy con `content_hash` vuoto non inventa mai `''` se il file Markdown manca:
+          lascia il record senza FTS/hash così ogni mutazione o recovery fallirà fail-closed.
         """
         with self.store._write() as conn:
             pending_uids = {
@@ -782,17 +810,33 @@ class ServerStore:
                 if uid in pending_uids:
                     continue
                 has_fts = uid in fts_by_uid
-                has_hash = bool(r["content_hash"])
+                stored_hash = r["content_hash"] or ""
+                has_hash = bool(stored_hash)
                 if has_fts and has_hash:
                     continue
                 try:
                     fp = resolve_inside(self.brain_dir, _posix_rel(r["filepath"]))
                 except IntegrityError:
+                    if not has_fts and has_hash:
+                        self._gate_reasons.append(f"backfill FTS rifiutato: percorso non valido per {uid}")
                     continue
                 if not fp.is_file() or fp.is_symlink():
+                    if not has_fts and has_hash:
+                        self._gate_reasons.append(f"backfill FTS rifiutato: file canonico assente per {uid}")
                     continue
-                disk_content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+                try:
+                    disk_content = parse_memory_file(fp.read_text(encoding="utf-8")).content
+                except (OSError, UnicodeDecodeError) as exc:
+                    if not has_fts and has_hash:
+                        self._gate_reasons.append(f"backfill FTS rifiutato: file illeggibile per {uid} ({exc})")
+                    continue
+                disk_hash = sha256_hex(disk_content.encode("utf-8"))
                 if not has_fts:
+                    if has_hash and disk_hash != stored_hash:
+                        self._gate_reasons.append(
+                            f"backfill FTS rifiutato: proiezione su disco discorde da content_hash per {uid}"
+                        )
+                        continue
                     tags_str = " ".join(json.loads(r["tags"] or "[]"))
                     conn.execute(
                         "INSERT INTO memories_fts (uid, title, content, tags) VALUES (?, ?, ?, ?)",
@@ -801,12 +845,12 @@ class ServerStore:
                     if not has_hash:
                         conn.execute(
                             "UPDATE memories SET content_hash = ? WHERE uid = ? AND content_hash = ''",
-                            (sha256_hex(disk_content.encode("utf-8")), uid),
+                            (disk_hash, uid),
                         )
                 elif not has_hash and fts_by_uid[uid] == disk_content:
                     conn.execute(
                         "UPDATE memories SET content_hash = ? WHERE uid = ? AND content_hash = ''",
-                        (sha256_hex(disk_content.encode("utf-8")), uid),
+                        (disk_hash, uid),
                     )
 
     # ── Audit Hash-Chain (§5.5, W15) ──────────────────────────
@@ -1825,13 +1869,8 @@ class ServerStore:
                 now = _utcnow()
                 new_rev = row["revision"] + 1
                 new_tags = payload.get("tags") if payload.get("tags") is not None else json.loads(row["tags"] or "[]")
-                if new_content is None:
-                    old_content, _ = self._canonical_content_for_write(conn, row)
-                    eff_content = old_content
-                else:
-                    fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
-                    old_content = fts["content"] if fts is not None else ""
-                    eff_content = new_content
+                old_content, _ = self._canonical_content_for_write(conn, row)
+                eff_content = old_content if new_content is None else new_content
                 quarantined = bool(row["quarantine"]) or is_suspicious_poisoning(eff_content)
 
                 if new_content is not None:

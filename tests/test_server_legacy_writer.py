@@ -300,3 +300,153 @@ def test_sqlite_error_reading_journal_in_finalize_or_close_gate_returns_503(tmp_
     assert ei.value.code == "DEGRADED"
     assert ei.value.extra == {"tx_id": "tx-select-fail", "committed": True}
     assert h.store.integrity_status()["open"] is False
+
+
+# ── R4-02: verifica del contenuto canonico in backfill FTS e storia PATCH ──
+
+def test_fts_backfill_rejects_mismatched_disk_projection_and_closes_gate(tmp_path, legacy_brain):
+    """R4-02: con `content_hash` già presente ma riga `memories_fts` mancante, se il file
+    Markdown su disco ha digest diverso da `content_hash`, il backfill NON lo indicizza
+    e tiene chiuso il gate. Con file coerente (controllo positivo), ricostruisce FTS e apre."""
+    uid = legacy_brain
+    h = ServerHarness(tmp_path)
+    with h.store.store._conn() as conn:
+        row = conn.execute("SELECT filepath, content_hash FROM memories WHERE uid = ?", (uid,)).fetchone()
+    assert row["content_hash"] == sha256_hex("versione C legacy".encode("utf-8"))
+    proj = h.brain_dir / row["filepath"]
+    original_md = proj.read_text(encoding="utf-8")
+
+    # Simula perdita FTS + manomissione del Markdown su disco
+    proj.write_text(original_md.replace("versione C legacy", "testo alterato su disco"), encoding="utf-8")
+    with h.store.store._write() as conn:
+        conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+
+    reopened = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened.integrity_status()["open"] is False
+    with reopened.store._conn() as conn:
+        fts = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+    assert fts is None
+
+    # Ripristinato il file coerente con `content_hash`, la riapertura ricostruisce FTS e apre il gate
+    proj.write_text(original_md, encoding="utf-8")
+    reopened_ok = ServerStore(h.brain_dir, tombstone_log_path=h.tombstone_log)
+    assert reopened_ok.integrity_status()["open"] is True
+    with reopened_ok.store._conn() as conn:
+        fts_ok = conn.execute("SELECT content FROM memories_fts WHERE uid = ?", (uid,)).fetchone()
+    assert fts_ok is not None
+    assert fts_ok["content"] == "versione C legacy"
+
+
+def test_patch_with_new_content_verifies_previous_version_without_inventing_empty(tmp_path, legacy_brain):
+    """R4-02: `PATCH` con nuovo `content` e riga `memories_fts` mancante:
+    - se il Markdown su disco coincide con `content_hash`, preserva il vecchio contenuto
+      reale in `memory_versions` (mai `""`);
+    - se manca o discorda anche il Markdown, fallisce 503 DEGRADED prima del commit
+      senza archiviare una versione vuota né avanzare la revisione."""
+    from wadachi.mdio import parse_memory_file
+
+    uid = legacy_brain
+    h = ServerHarness(tmp_path)
+    with h.store.store._write() as conn:
+        conn.execute("UPDATE memories SET status = 'proposed' WHERE uid = ?", (uid,))
+        row = conn.execute("SELECT id, filepath, revision, content_hash FROM memories WHERE uid = ?", (uid,)).fetchone()
+        conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+
+    lease = h.make_lease(grants=[{
+        "namespace": "project/alpha", "capabilities": ["read", "write"], "max_sensitivity": "restricted",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    proj = h.brain_dir / row["filepath"]
+    original_md = proj.read_text(encoding="utf-8")
+
+    # Caso 1: FTS assente e Markdown manomesso → 503 prima del commit, nessuna versione vuota
+    proj.write_text(original_md.replace("versione C legacy", "file manomesso"), encoding="utf-8")
+    with TestClient(h.op_app) as op:
+        r_bad = op.patch(
+            f"/v1/memories/{uid}",
+            headers=hdrs,
+            json={"expected_revision": row["revision"], "content": "nuova versione"},
+        )
+        assert r_bad.status_code == 503
+        assert r_bad.json()["error"]["code"] == "DEGRADED"
+
+    with h.store.store._conn() as conn:
+        rev_after_bad = conn.execute("SELECT revision FROM memories WHERE uid = ?", (uid,)).fetchone()[0]
+        vers_count_bad = conn.execute("SELECT COUNT(*) FROM memory_versions WHERE memory_id = ?", (row["id"],)).fetchone()[0]
+    assert rev_after_bad == row["revision"]
+
+    # Caso 2: FTS assente ma Markdown su disco coerente con `content_hash` → 200 e storia preservata
+    proj.write_text(original_md, encoding="utf-8")
+    with TestClient(h.op_app) as op:
+        r_ok = op.patch(
+            f"/v1/memories/{uid}",
+            headers=hdrs,
+            json={"expected_revision": row["revision"], "content": "nuova versione verificata"},
+        )
+        assert r_ok.status_code == 200
+
+    with h.store.store._conn() as conn:
+        rev_after_ok = conn.execute("SELECT revision FROM memories WHERE uid = ?", (uid,)).fetchone()[0]
+        last_ver = conn.execute(
+            "SELECT content FROM memory_versions WHERE memory_id = ? ORDER BY id DESC LIMIT 1",
+            (row["id"],),
+        ).fetchone()[0]
+        vers_count_ok = conn.execute("SELECT COUNT(*) FROM memory_versions WHERE memory_id = ?", (row["id"],)).fetchone()[0]
+    assert rev_after_ok == row["revision"] + 1
+    assert vers_count_ok == vers_count_bad + 1
+    assert parse_memory_file(last_ver).content == "versione C legacy"
+
+
+def test_legitimately_empty_document_distinguished_from_missing_source(tmp_path):
+    """R4-02: un documento con contenuto legittimamente vuoto (`content_hash == sha256('')`)
+    resta patchabile quando la fonte vuota è verificabile, ma fallisce 503 se mancano sia FTS sia il file."""
+    from wadachi.mdio import parse_memory_file
+
+    h = ServerHarness(tmp_path)
+    lease = h.make_lease(grants=[{
+        "namespace": "task/t1", "capabilities": ["read", "write"], "max_sensitivity": "internal",
+    }])
+    hdrs = {"Authorization": f"Bearer {lease}"}
+    with TestClient(h.op_app) as op:
+        c = op.post(
+            "/v1/memories",
+            headers={**hdrs, "Idempotency-Key": "ik-r4-02-empty"},
+            json={
+                "namespace": "task/t1", "title": "Vuota legittima", "content": "",
+                "sensitivity": "internal",
+            },
+        )
+        assert c.status_code == 201
+        uid = c.json()["data"]["uid"]
+
+        with h.store.store._conn() as conn:
+            row = conn.execute("SELECT id, filepath, content_hash FROM memories WHERE uid = ?", (uid,)).fetchone()
+        assert row["content_hash"] == sha256_hex(b"")
+
+        # 1) Se mancano sia FTS sia il file su disco, NON inventa '': fallisce 503
+        proj = h.brain_dir / row["filepath"]
+        saved_md = proj.read_text(encoding="utf-8")
+        proj.unlink()
+        with h.store.store._write() as conn:
+            conn.execute("DELETE FROM memories_fts WHERE uid = ?", (uid,))
+        r_missing = op.patch(
+            f"/v1/memories/{uid}",
+            headers=hdrs,
+            json={"expected_revision": 1, "content": "ora popolata"},
+        )
+        assert r_missing.status_code == 503
+
+        # 2) Ripristinato il file legittimamente vuoto (hash == sha256('')), il PATCH riesce e archivia ''
+        proj.write_text(saved_md, encoding="utf-8")
+        r_ok = op.patch(
+            f"/v1/memories/{uid}",
+            headers=hdrs,
+            json={"expected_revision": 1, "content": "ora popolata"},
+        )
+        assert r_ok.status_code == 200
+        with h.store.store._conn() as conn:
+            last_ver = conn.execute(
+                "SELECT content FROM memory_versions WHERE memory_id = ? ORDER BY id DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()[0]
+        assert parse_memory_file(last_ver).content == ""
